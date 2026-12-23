@@ -171,6 +171,22 @@ jobs:
             echo "::error::The BOT_TOKEN secret is not set."
             exit 1
           fi
+          # The runner's DNS for api.github.com sometimes fails for a whole run;
+          # every PR check then fails and nothing can be submitted. Stop at once
+          # instead of trying each item.
+          reachable=0
+          for attempt in 1 2 3; do
+            if gh api rate_limit --jq .resources.core.limit > /dev/null 2>&1; then
+              reachable=1
+              break
+            fi
+            sleep 20
+          done
+          if [ "$reachable" -eq 0 ]; then
+            echo "skip=the GitHub API was not reachable from the runner (DNS)" >> "$GITHUB_OUTPUT"
+            echo "::warning::The GitHub API is not reachable from the runner: nothing was changed."
+            exit 0
+          fi
           limit=10
           prs() {
             gh api -X GET search/issues \
@@ -246,6 +262,21 @@ jobs:
           if [ -z "$GITHUB_TOKEN" ]; then
             echo "::error::The BOT_TOKEN secret is not set."
             exit 1
+          fi
+          # The runner's DNS for api.github.com sometimes fails for a whole run;
+          # every PR check then fails and nothing can be submitted. Stop at once
+          # instead of trying each item.
+          reachable=0
+          for attempt in 1 2 3; do
+            if gh api rate_limit --jq .resources.core.limit > /dev/null 2>&1; then
+              reachable=1
+              break
+            fi
+            sleep 20
+          done
+          if [ "$reachable" -eq 0 ]; then
+            echo "::warning::The GitHub API is not reachable from the runner: nothing was changed."
+            exit 0
           fi
           open=$(gh api -X GET search/issues \
             -f q="repo:microsoft/winget-pkgs is:pr is:open author:$BOT_LOGIN" \

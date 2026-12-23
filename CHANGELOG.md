@@ -67,6 +67,9 @@ All notable changes to PkgScout are listed here. The format follows
   no longer planned: Microsoft keeps them current itself.
 
 ### Fixed
+- The `Update plan` workflow stops its submit and dead-version steps at once when the
+  GitHub API cannot be reached from the runner (a DNS failure lasted a whole run
+  and every item was tried and skipped one by one), and the status issue says why.
 - A package is skipped when another package already offers the same release
   files at this version or a newer one (a renamed project whose old package
   stays in winget-pkgs while a new one carries the updates).
