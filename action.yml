@@ -1,0 +1,129 @@
+name: PkgScout
+description: Automatically publish or update WinGet package manifests on release using PkgScout.
+branding:
+  icon: package
+  color: blue
+
+inputs:
+  identifier:
+    description: WinGet package identifier (for example `Publisher.Package`).
+    required: true
+  version:
+    description: Version to publish. Defaults to the release tag with a leading `v` stripped.
+    required: false
+    default: ""
+  installers-regex:
+    description: Regex selecting installer assets from the GitHub release.
+    required: false
+    default: '\.(exe|msi|msix|appx)(bundle)?$'
+  token:
+    description: GitHub Personal Access Token with `public_repo` scope.
+    required: true
+  replace:
+    description: Replace the previous version in the same pull request (`true`/`false`).
+    required: false
+    default: "false"
+  dry-run:
+    description: Generate and print manifests without submitting a pull request.
+    required: false
+    default: "false"
+  pkgscout-version:
+    description: PkgScout release tag to download (defaults to `latest`).
+    required: false
+    default: latest
+
+outputs:
+  pr-url:
+    description: URL of the opened pull request, when submitted.
+    value: ${{ steps.run.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install PkgScout
+      shell: bash
+      env:
+        PKGSCOUT_VERSION: ${{ inputs.pkgscout-version }}
+      run: |
+        set -euo pipefail
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "$os" in
+          Linux)  os_part="linux" ;;
+          Darwin) os_part="macos" ;;
+          MINGW*|MSYS*|CYGWIN*) os_part="windows" ;;
+          *) echo "::error::Unsupported OS: $os"; exit 1 ;;
+        esac
+        case "$arch" in
+          x86_64|amd64) arch_part="x64" ;;
+          arm64|aarch64) arch_part="arm64" ;;
+          *) echo "::error::Unsupported architecture: $arch"; exit 1 ;;
+        esac
+        if [ "$PKGSCOUT_VERSION" = "latest" ]; then
+          tag="$(curl -fsSL https://api.github.com/repos/UnarchiveTech/PkgScout/releases/latest | jq -r '.tag_name')"
+        else
+          tag="$PKGSCOUT_VERSION"
+        fi
+        if [ "$os_part" = "windows" ]; then
+          archive="pkgscout-${tag}-${os_part}-${arch_part}.zip"
+        else
+          archive="pkgscout-${tag}-${os_part}-${arch_part}.tar.gz"
+        fi
+        base="https://github.com/UnarchiveTech/PkgScout/releases/download/${tag}"
+        tmp="$(mktemp -d)"
+        curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+        if [ "$os_part" = "windows" ]; then
+          unzip -q "${tmp}/${archive}" -d "$tmp"
+        else
+          tar -xzf "${tmp}/${archive}" -C "$tmp"
+          chmod +x "${tmp}/pkgscout"
+        fi
+        echo "$tmp" >> "$GITHUB_PATH"
+
+    - name: Update WinGet manifest
+      id: run
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        IDENTIFIER: ${{ inputs.identifier }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INSTALLERS_REGEX: ${{ inputs.installers-regex }}
+        REPLACE: ${{ inputs.replace }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        REPOSITORY: ${{ github.repository }}
+        FORCE_HYPERLINK: "0"
+      run: |
+        set -euo pipefail
+        version="$INPUT_VERSION"
+        if [ -z "$version" ]; then
+          version="${RELEASE_TAG#v}"
+        fi
+        if [ -z "$version" ]; then
+          echo "::error::Could not determine version; pass the `version` input."
+          exit 1
+        fi
+        urls=()
+        while IFS= read -r url; do
+          [ -n "$url" ] && urls+=("$url")
+        done < <(
+          curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+          | jq -r --arg re "$INSTALLERS_REGEX" '.assets[] | select(.name | test($re; "i")) | .browser_download_url'
+        )
+        if [ "${#urls[@]}" -eq 0 ]; then
+          echo "::error::No release assets matched installers-regex: ${INSTALLERS_REGEX}"
+          exit 1
+        fi
+        args=(update "$IDENTIFIER" --version "$version" --urls "${urls[@]}")
+        if [ "$REPLACE" = "true" ]; then
+          args+=(--replace)
+        fi
+        if [ "$DRY_RUN" = "true" ]; then
+          args+=(--dry-run)
+        else
+          args+=(--submit)
+        fi
+        output="$(pkgscout "${args[@]}" 2>&1 | tee /dev/stderr)"
+        pr_url="$(printf '%s\n' "$output" | grep -Eo 'https://github\.com/[^[:space:]]+/pull/[0-9]+' | tail -1 || true)"
+        echo "pr-url=${pr_url}" >> "$GITHUB_OUTPUT"
