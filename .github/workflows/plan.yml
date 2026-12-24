@@ -1,0 +1,502 @@
+# Every 3 hours: find packages behind upstream, check them, dry-run the new
+# ones and submit up to 10 PRs as the bot account. Nothing is committed.
+#
+# This repository is public, so the run page, its logs and artifacts are too:
+# they show counts, never the update commands. To get the commands, run
+# `pkgscout plan --csv UpstreamNewer.csv --urls` on your own machine.
+#
+# One status issue (label `plan-status`) is updated on every run. A comment
+# that mentions the user in the NOTIFY_USER repository variable is added only
+# when something needs a person: the plan step failed, dry-run items failed,
+# or items are held for review. A follow-up comment says when it clears.
+# Repository variables (all optional):
+#   NOTIFY_USER        who to mention and assign (a GitHub login)
+#   PKGSCOUT_MY_LOGIN  your PR authors, comma-separated
+#
+# Submitting happens on every run, only when the repository variable
+# AUTO_SUBMIT is `true` and the secret BOT_TOKEN (the bot account's token)
+# exists. Set AUTO_SUBMIT to anything else to stop it. At most 10 PRs per run;
+# it skips when the bot already has 20 open PRs or 2 closed by someone else
+# without merge in the last 7 days.
+
+name: Update plan
+
+on:
+  schedule:
+    # Not on the hour: GitHub delays or drops many jobs scheduled then.
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      max_checks:
+        description: "Candidates to check over the network this run"
+        default: "500"
+      dry_run_limit:
+        description: "New commands to dry-run this run"
+        default: "15"
+
+permissions:
+  contents: read
+  # Only for the status issue; nothing else is written.
+  issues: write
+
+concurrency:
+  group: update-plan
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The finished binary, keyed by the source: when the code has not
+      # changed, the toolchain, Rust cache and build are skipped.
+      - name: Restore built binary
+        id: bin
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release/pkgscout
+          key: pkgscout-${{ runner.os }}-${{ hashFiles('src/**', 'crates/**', 'build.rs', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.bin.outputs.cache-hit != 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.bin.outputs.cache-hit != 'true'
+
+      - name: Build
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: cargo build --release --locked
+
+      - name: Clone winget-pkgs
+        run: git clone --depth=1 --quiet https://github.com/microsoft/winget-pkgs.git ../winget-pkgs
+
+      # State (tag lists, ETags, saved plan results, run log) carries over
+      # between runs, so each run only checks what is new.
+      - name: Restore state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/upstream_state.db
+          key: winget-state-${{ github.run_id }}
+          restore-keys: winget-state-
+
+      # Full tag histories for learning each package's tag pattern
+      # (git ls-remote, no API quota). Oldest first, within a budget, kept in
+      # the cached database: a full pull spreads over a few runs, then each
+      # repository is refreshed about weekly.
+      - name: Tag histories (no API quota)
+        run: ./target/release/pkgscout tags --budget-minutes 6 || true
+
+      - name: Sweep (no API quota)
+        # Deleted repos and repos without releases are not failures. The
+        # sweep fails only on many real errors (an outage); then planning
+        # is skipped, and the summary, debug CSV and state still run.
+        run: ./target/release/pkgscout sweep --output data/UpstreamNewer.csv
+
+      # Who keeps each package updated, from merged PRs (kept in the cached
+      # database; each run fetches only the new ones). The plan checks
+      # packages nobody else updates first.
+      - name: Coverage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PKGSCOUT_MY_LOGIN: ${{ vars.PKGSCOUT_MY_LOGIN || 'TejasMate,pkgscout-bot' }}
+        run: ./target/release/pkgscout coverage --out data/coverage.csv || true
+
+      - name: Plan (checks only, never submits)
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tells your own PRs from others' in each package's PR history.
+          PKGSCOUT_MY_LOGIN: ${{ vars.PKGSCOUT_MY_LOGIN || 'TejasMate,pkgscout-bot' }}
+        # Releases younger than 24 h wait, so publishers' own update bots
+        # can submit first; the PR check then sees their PR.
+        # The log is kept in data/plan.log (not uploaded) so the status issue can
+        # report how many packages were checked, reused or deferred.
+        run: |
+          mkdir -p data
+          set -o pipefail  # a failed plan must fail the step, not tee's success
+          ./target/release/pkgscout plan --csv data/UpstreamNewer.csv --urls \
+            --max-checks ${{ inputs.max_checks || '500' }} \
+            --min-release-age-hours 24 2>&1 | tee data/plan.log
+
+      - name: Dry run new commands (never submits)
+        if: steps.plan.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # apply without --yes generates the manifests via the built-in engine
+        # and exits. It re-checks PRs and files first, holds an update
+        # whose installer type, architecture or scope changed (status `review`),
+        # and records each result in the run log.
+        run: |
+          if [ "$(jq length data/plan_new.json 2>/dev/null || echo 0)" = "0" ]; then
+            echo "No new commands: no dry run."
+            exit 0
+          fi
+          rc=0
+          ./target/release/pkgscout apply --plan data/plan_new.json \
+            --limit "${{ inputs.dry_run_limit || '15' }}" \
+            --report data/dryrun.csv || rc=$?
+          # Exit codes: 0 = clean, 1 = dry-run item failures recorded in CSV, 2 = items held for review.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 2 ]; then
+            exit "$rc"
+          fi
+          [ -f data/dryrun.csv ]
+
+      # Keeps the bot's fork of winget-pkgs level with upstream, so the PR
+      # branches it creates start from the current files. A failure here
+      # never stops the submission.
+      - name: Sync the bot's fork with winget-pkgs
+        id: sync_fork
+        if: >-
+          steps.plan.outcome == 'success' && vars.AUTO_SUBMIT == 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: ./target/release/pkgscout sync
+
+      # Off unless AUTO_SUBMIT is `true`; the secret is used by this step and
+      # the status step only. At most 10 PRs, and none while the bot has many
+      # open PRs or a poor recent record.
+      - name: Submit (up to 10 PRs)
+        id: submit
+        if: >-
+          steps.plan.outcome == 'success' && vars.AUTO_SUBMIT == 'true'
+        env:
+          # The search API returns nothing for the workflow's own token, so the
+          # guards below search with the bot's token.
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_LOGIN: ${{ vars.BOT_LOGIN || 'pkgscout-bot' }}
+          PKGSCOUT_MY_LOGIN: ${{ vars.PKGSCOUT_MY_LOGIN || 'TejasMate,pkgscout-bot' }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::The BOT_TOKEN secret is not set."
+            exit 1
+          fi
+          # The runner's DNS for api.github.com sometimes fails for a whole run;
+          # every PR check then fails and nothing can be submitted. Stop at once
+          # instead of trying each item.
+          reachable=0
+          for attempt in 1 2 3; do
+            if gh api rate_limit --jq .resources.core.limit > /dev/null 2>&1; then
+              reachable=1
+              break
+            fi
+            sleep 20
+          done
+          if [ "$reachable" -eq 0 ]; then
+            echo "skip=the GitHub API was not reachable from the runner (DNS)" >> "$GITHUB_OUTPUT"
+            echo "::warning::The GitHub API is not reachable from the runner: nothing was changed."
+            exit 0
+          fi
+          limit=10
+          prs() {
+            gh api -X GET search/issues \
+              -f q="repo:microsoft/winget-pkgs is:pr author:$BOT_LOGIN pkgscout in:body $1" \
+              -f per_page=1 --jq .total_count
+          }
+          open=$(prs "is:open")
+          since=$(date -u -d '7 days ago' +%F)
+          # A PR the bot closed itself (a corrected one replaced it) is not a
+          # rejection; only PRs closed by someone else count.
+          rejected=0
+          for n in $(gh api -X GET search/issues \
+            -f q="repo:microsoft/winget-pkgs is:pr author:$BOT_LOGIN pkgscout in:body is:closed is:unmerged closed:>=$since" \
+            -f per_page=30 --jq '.items[].number'); do
+            closer=$(gh api "repos/microsoft/winget-pkgs/issues/$n" --jq '.closed_by.login // ""')
+            [ "$closer" = "$BOT_LOGIN" ] || rejected=$((rejected + 1))
+          done
+          if [ "$open" -ge 20 ]; then
+            echo "skip=the bot already has $open open PRs (limit 20)" >> "$GITHUB_OUTPUT"
+            echo "Not submitting: $open open PRs."
+            exit 0
+          fi
+          if [ "$rejected" -ge 2 ]; then
+            echo "skip=$rejected of the bot's PRs were closed without merge in the last 7 days" >> "$GITHUB_OUTPUT"
+            echo "Not submitting: $rejected recent rejections."
+            exit 0
+          fi
+          rc=0
+          ./target/release/pkgscout apply --plan data/plan.json --yes \
+            --limit "$limit" --report data/submit.csv || rc=$?
+          # Exit codes: 0 = clean, 1 = failures recorded in the CSV, 2 = items held for review.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 2 ]; then
+            exit "$rc"
+          fi
+          if [ -f data/submit.csv ]; then
+            echo "submitted=$(python3 .github/scripts/csvq.py num data/submit.csv 2 submitted)" >> "$GITHUB_OUTPUT"
+            echo "submit_failed=$(python3 .github/scripts/csvq.py num data/submit.csv 2 failed)" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Deletes the bot's branches whose pull request was merged. Open and
+      # closed-without-merge pull requests keep their branches. A failure here
+      # never fails the run.
+      - name: Delete merged branches of the bot's fork
+        id: cleanup_branches
+        if: always() && vars.AUTO_SUBMIT == 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: ./target/release/pkgscout cleanup --only-merged --all
+
+      - name: Update the bot's profile
+        if: always() && vars.AUTO_SUBMIT == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: ./.github/scripts/bot-profile.sh pkgscout-bot
+
+      - name: Debug CSV
+        if: always()
+        run: ./target/release/pkgscout debug-csv --html data/packages.html || true
+
+      # Installer URLs of all of winget-pkgs, a share per run; a URL is
+      # reported only after a month of failures. Plain HTTP, no API quota.
+      - name: Dead installer URLs (no API quota)
+        if: always()
+        run: ./target/release/pkgscout dead-urls --max-urls 5000 --minutes 15 --out data || true
+
+      # Removal PRs for versions whose installer URLs have been dead for a
+      # month. Off unless AUTO_REMOVE_DEAD is `true`. At most 2 per run, and
+      # none while the bot has 20 or more open PRs. Each one is re-checked
+      # against upstream and existing PRs before it is submitted.
+      - name: Remove dead versions (up to 2 PRs)
+        id: remove_dead
+        if: always() && vars.AUTO_REMOVE_DEAD == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_LOGIN: ${{ vars.BOT_LOGIN || 'pkgscout-bot' }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::The BOT_TOKEN secret is not set."
+            exit 1
+          fi
+          # The runner's DNS for api.github.com sometimes fails for a whole run;
+          # every PR check then fails and nothing can be submitted. Stop at once
+          # instead of trying each item.
+          reachable=0
+          for attempt in 1 2 3; do
+            if gh api rate_limit --jq .resources.core.limit > /dev/null 2>&1; then
+              reachable=1
+              break
+            fi
+            sleep 20
+          done
+          if [ "$reachable" -eq 0 ]; then
+            echo "::warning::The GitHub API is not reachable from the runner: nothing was changed."
+            exit 0
+          fi
+          open=$(gh api -X GET search/issues \
+            -f q="repo:microsoft/winget-pkgs is:pr is:open author:$BOT_LOGIN" \
+            -f per_page=1 --jq .total_count)
+          if [ "$open" -ge 20 ]; then
+            echo "Not removing: $open open PRs."
+            exit 0
+          fi
+          rc=0
+          ./target/release/pkgscout dead-urls --report-only --apply --yes \
+            --limit 2 --out data || rc=$?
+          # 1 = a removal failed; the log keeps the reason.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            exit "$rc"
+          fi
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/upstream_state.db
+          key: winget-state-${{ github.run_id }}
+
+      - name: Summary
+        if: always()
+        run: |
+          count() { [ -s "$1" ] && { grep -c . "$1" || true; } || echo 0; }
+          {
+            echo "## Recent runs"
+            echo
+            echo '```'
+            ./target/release/pkgscout stats --last 6 || true
+            echo '```'
+            echo
+            echo "## Update commands (not submitted)"
+            echo
+            echo "The commands are not shown here; this repository is public."
+            echo
+            echo "- new since the last run: $(count data/plan_new.txt)"
+            echo "- all current commands: $(count data/plan.txt)"
+            echo "- dead installer URL versions: $(count data/dead_remove_commands.txt)"
+            if [ -s data/dryrun.csv ]; then
+              echo
+              echo "### Dry run"
+              echo '```'
+              python3 .github/scripts/csvq.py count data/dryrun.csv 2
+              echo '```'
+            fi
+            if [ -f data/skipped.csv ]; then
+              echo
+              echo "### Skipped, by reason"
+              echo '```'
+              python3 .github/scripts/csvq.py count data/skipped.csv 3 strip
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Status issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NOTIFY_USER: ${{ vars.NOTIFY_USER }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          MY_LOGIN: ${{ vars.PKGSCOUT_MY_LOGIN || 'TejasMate,pkgscout-bot' }}
+          SUBMITTED: ${{ steps.submit.outputs.submitted }}
+          SUBMIT_FAILED: ${{ steps.submit.outputs.submit_failed }}
+          SUBMIT_SKIP: ${{ steps.submit.outputs.skip }}
+          # The search API returns nothing for the workflow's own token, so outcomes
+          # are looked up with the bot's token (read-only use).
+          SEARCH_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          # Pull requests made by this tool (its body says so), by your accounts.
+          # A failed search prints `x` and a warning instead of a silent zero.
+          prs() {
+            local out
+            if out=$(GH_TOKEN="$SEARCH_TOKEN" gh api -X GET search/issues \
+              -f q="repo:microsoft/winget-pkgs is:pr pkgscout in:body author:$1 $2" \
+              -f per_page=1 --jq .total_count 2>&1); then
+              echo "$out"
+            else
+              echo "::warning::PR search failed for $1 ($2): $out" >&2
+              echo x
+            fi
+            sleep 2
+          }
+          open=0; merged=0; rejected=0; unavailable=""
+          if [ -n "$SEARCH_TOKEN" ]; then
+            for login in ${MY_LOGIN//,/ }; do
+              o=$(prs "$login" "is:open")
+              m=$(prs "$login" "is:merged")
+              r=$(prs "$login" "is:closed is:unmerged")
+              case "$o$m$r" in
+                *x*) unavailable=1 ;;
+                *) open=$((open + o)); merged=$((merged + m)); rejected=$((rejected + r)) ;;
+              esac
+            done
+          fi
+          rate="n/a"
+          [ $((merged + rejected)) -gt 0 ] && rate="$((100 * merged / (merged + rejected)))%"
+          count() { [ -s "$1" ] && { grep -c . "$1" || true; } || echo 0; }
+          new=$(count data/plan_new.txt)
+          total=$(count data/plan.txt)
+          dead=$(count data/dead_remove_commands.txt)
+          coverage="not available"
+          stats=$(grep -h '^plan: [0-9]* checked now' data/plan.log 2>/dev/null | tail -1)
+          if [ -n "$stats" ]; then
+            coverage=$(echo "$stats" | sed -E 's/^plan: ([0-9]+) checked now.* ([0-9]+) reused from earlier runs, ([0-9]+) deferred.*/\1 checked now, \2 reused from earlier runs (checked within 24 h), \3 deferred to the next run/')
+          fi
+          failed=0
+          [ -s data/dryrun.csv ] && failed=$(python3 .github/scripts/csvq.py num data/dryrun.csv 2 failed)
+          review=0
+          [ -s data/dryrun.csv ] && review=$(python3 .github/scripts/csvq.py num data/dryrun.csv 2 review)
+          problems=""
+          [ "$PLAN_OUTCOME" != "success" ] && problems="the plan step ${PLAN_OUTCOME:-did not run}; "
+          [ "$failed" -gt 0 ] && problems="${problems}$failed failed in the dry run; "
+          [ "$review" -gt 0 ] && problems="${problems}$review held for review (installer type, architecture or scope changed); "
+          [ "${SUBMIT_FAILED:-0}" -gt 0 ] && problems="${problems}$SUBMIT_FAILED submission(s) failed; "
+          signature="plan=${PLAN_OUTCOME:-none};failed=$failed;review=$review;submit_failed=${SUBMIT_FAILED:-0}"
+          gh label create plan-status --color 0E8A16 \
+            --description "Status of the Update plan workflow" --force >/dev/null
+          number=$(gh issue list --label plan-status --state open --limit 1 --json number --jq '.[0].number // empty')
+          previous=""
+          if [ -n "$number" ]; then
+            previous=$(gh issue view "$number" --json body --jq .body | sed -n 's/.*<!-- alert:\(.*\) -->.*/\1/p' | head -1)
+          fi
+          if [ -z "$SEARCH_TOKEN" ]; then
+            outcomes=""
+            if [ -n "$number" ]; then
+              outcomes=$(gh issue view "$number" --json body --jq .body | sed -n '/<!-- outcomes-begin -->/,/<!-- outcomes-end -->/p')
+            fi
+            [ -z "$outcomes" ] && outcomes="<!-- outcomes-begin -->
+          Outcomes of PRs made by PkgScout: not available (no bot token).
+          <!-- outcomes-end -->"
+          elif [ -n "$unavailable" ]; then
+            outcomes="<!-- outcomes-begin -->
+          Outcomes of PRs made by PkgScout: unavailable (the search failed; see the run log).
+          <!-- outcomes-end -->"
+          else
+            outcomes="<!-- outcomes-begin -->
+          Outcomes of PRs made by PkgScout (winget-pkgs), as of $(date -u '+%Y-%m-%d %H:%M UTC'):
+          - open: $open
+          - merged: $merged
+          - closed without merge: $rejected
+          - merge rate: $rate
+          <!-- outcomes-end -->"
+          fi
+          submit_note=""
+          if [ -n "$SUBMIT_SKIP" ]; then
+            submit_note="Not submitted this run: $SUBMIT_SKIP.
+          "
+          elif [ -n "$SUBMITTED" ]; then
+            submit_note="Submitted this run: $SUBMITTED.
+          "
+            if [ -s data/submit.csv ]; then
+              submit_note="${submit_note}$(python3 .github/scripts/csvq.py rows data/submit.csv 2 submitted | cut -c1-200)
+          "
+            fi
+          fi
+          now=$(date -u '+%Y-%m-%d %H:%M UTC')
+          body="Latest run: $RUN_URL ($now)
+
+          - new since the previous run: $new
+          - all current commands: $total
+          - packages this run: $coverage
+          - failed in the dry run: $failed
+          - held for review: $review
+          - versions with dead installer URLs: $dead
+
+          $outcomes
+
+          ${submit_note}${problems:-Nothing needs attention.}
+          PRs are opened by this workflow as the bot, at most 10 per run (AUTO_SUBMIT switches it off).
+
+          <!-- alert:$signature -->"
+          if [ -z "$number" ]; then
+            url=$(gh issue create --title "Update plan status" --label plan-status --body "$body")
+            number="${url##*/}"
+            [ -n "$NOTIFY_USER" ] && gh issue edit "$number" --add-assignee "$NOTIFY_USER" >/dev/null 2>&1 || true
+            gh issue pin "$number" >/dev/null 2>&1 || true
+            previous="plan=success;failed=0;review=0"
+          else
+            gh issue edit "$number" --body "$body" >/dev/null
+            [ -n "$NOTIFY_USER" ] && gh issue edit "$number" --add-assignee "$NOTIFY_USER" >/dev/null 2>&1 || true
+          fi
+          mention=""
+          [ -n "$NOTIFY_USER" ] && mention="@$NOTIFY_USER "
+          clear="plan=success;failed=0;review=0"
+          if [ -n "$problems" ] && [ "$signature" != "$previous" ]; then
+            gh issue comment "$number" --body "${mention}Needs attention: ${problems%; }. $RUN_URL" >/dev/null
+          elif [ -z "$problems" ] && [ "$previous" != "$clear" ] && [ -n "$previous" ]; then
+            # Recovered: remove this workflow's alert comments, so the issue
+            # shows comments only while something needs you.
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" --paginate \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | test("Needs attention:"))) | .id'); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$id" >/dev/null 2>&1 || true
+            done
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-plan-${{ github.run_number }}
+          path: |
+            data/skipped.csv
+            data/debug_all_packages.csv
+            data/packages.html
+            data/UpstreamNewer.csv
+            data/coverage.csv
+            data/dead_urls.csv
+            data/dead_versions.csv
+          if-no-files-found: warn
+          retention-days: 14
