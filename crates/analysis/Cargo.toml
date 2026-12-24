@@ -25,7 +25,7 @@ indextree = "4.9.2"
 inno = "0.7.6"
 itertools = "0.16.0"
 itoa = "1.0.19"
-lzma-rust2 = { version = "0.26.1", features = ["std"] }
+lzma-rust2 = { version = "0.27.0", features = ["std"] }
 memchr = "2.8.3"
 msi = "0.11.1"
 nt-time = { version = "0.15.0", features = ["chrono"] }
