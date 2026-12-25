@@ -1,5 +1,5 @@
 # Every 3 hours: find packages behind upstream, check them, dry-run the new
-# ones and submit up to 10 PRs as the bot account. Nothing is committed.
+# ones and submit up to 25 PRs as the bot account. Nothing is committed.
 #
 # This repository is public, so the run page, its logs and artifacts are too:
 # they show counts, never the update commands. To get the commands, run
@@ -15,8 +15,8 @@
 #
 # Submitting happens on every run, only when the repository variable
 # AUTO_SUBMIT is `true` and the secret BOT_TOKEN (the bot account's token)
-# exists. Set AUTO_SUBMIT to anything else to stop it. At most 10 PRs per run;
-# it skips when the bot already has 20 open PRs or 2 closed by someone else
+# exists. Set AUTO_SUBMIT to anything else to stop it. At most 25 PRs per run;
+# it skips when the bot already has 50 open PRs or 2 closed by someone else
 # without merge in the last 7 days.
 
 name: Update plan
@@ -155,9 +155,9 @@ jobs:
         run: ./target/release/pkgscout sync
 
       # Off unless AUTO_SUBMIT is `true`; the secret is used by this step and
-      # the status step only. At most 10 PRs, and none while the bot has many
+      # the status step only. At most 25 PRs, and none while the bot has many
       # open PRs or a poor recent record.
-      - name: Submit (up to 10 PRs)
+      - name: Submit (up to 25 PRs)
         id: submit
         if: >-
           steps.plan.outcome == 'success' && vars.AUTO_SUBMIT == 'true'
@@ -189,7 +189,8 @@ jobs:
             echo "::warning::The GitHub API is not reachable from the runner: nothing was changed."
             exit 0
           fi
-          limit=10
+          per_run=25
+          open_cap=50
           prs() {
             gh api -X GET search/issues \
               -f q="repo:microsoft/winget-pkgs is:pr author:$BOT_LOGIN pkgscout in:body $1" \
@@ -206,8 +207,8 @@ jobs:
             closer=$(gh api "repos/microsoft/winget-pkgs/issues/$n" --jq '.closed_by.login // ""')
             [ "$closer" = "$BOT_LOGIN" ] || rejected=$((rejected + 1))
           done
-          if [ "$open" -ge 20 ]; then
-            echo "skip=the bot already has $open open PRs (limit 20)" >> "$GITHUB_OUTPUT"
+          if [ "$open" -ge "$open_cap" ]; then
+            echo "skip=the bot already has $open open PRs (limit $open_cap)" >> "$GITHUB_OUTPUT"
             echo "Not submitting: $open open PRs."
             exit 0
           fi
@@ -216,6 +217,9 @@ jobs:
             echo "Not submitting: $rejected recent rejections."
             exit 0
           fi
+          # Never past the open cap: a run with little room submits less.
+          limit=$((open_cap - open))
+          [ "$limit" -gt "$per_run" ] && limit=$per_run
           rc=0
           ./target/release/pkgscout apply --plan data/plan.json --yes \
             --limit "$limit" --report data/submit.csv || rc=$?

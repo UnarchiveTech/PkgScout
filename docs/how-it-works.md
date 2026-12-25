@@ -126,8 +126,8 @@ commands by running `plan` on your own machine after review.
   this issue.
 
 - Submitting: when the repository variable `AUTO_SUBMIT` is `true` and the
-  secret `BOT_TOKEN` exists, every run submits at most 10 PRs as the bot
-  account. It skips when the bot already has 20 open PRs or 2 closed by
+  secret `BOT_TOKEN` exists, every run submits at most 25 PRs as the bot
+  account. It skips when the bot already has 50 open PRs or 2 closed by
   someone else without merge in the last 7 days (PRs the bot closed itself to
   replace them do not count), and the status issue says what was submitted or
   why not. Any other `AUTO_SUBMIT` value switches it off.
