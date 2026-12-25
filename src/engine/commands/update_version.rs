@@ -295,21 +295,20 @@ impl UpdateVersion {
             )
         })?;
 
-        let download_results = files
-            .analyze(|architecture, possible_installer_files| {
-                previous_zip_installer(&manifests.installer, architecture)
-                    .map(|previous_installer| {
-                        previous_nested_files(
-                            previous_installer,
-                            &manifests.installer,
-                            possible_installer_files,
-                        )
-                    })
-                    .unwrap_or_default()
-            })
-            .await?;
+        let previous_files = |architecture, possible_installer_files: &[Utf8PathBuf]| {
+            previous_zip_installer(&manifests.installer, architecture)
+                .map(|previous_installer| {
+                    previous_nested_files(
+                        previous_installer,
+                        &manifests.installer,
+                        possible_installer_files,
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let download_results = files.analyze(previous_files).await?;
 
-        let installers = download_results
+        let mut detected = download_results
             .into_values()
             .flat_map(|analyzer| {
                 let possible_installer_files = analyzer
@@ -317,17 +316,63 @@ impl UpdateVersion {
                     .as_ref()
                     .map(|zip| zip.possible_installer_files.clone())
                     .unwrap_or_default();
-                let mut installers = analyzer.into_installers();
-                for installer in &mut installers {
-                    carry_over_nested_installer(
-                        installer,
-                        &manifests.installer,
-                        &possible_installer_files,
-                    );
-                    carry_over_installer_type(installer, &manifests.installer);
-                    carry_over_chosen_fields(installer, &manifests.installer);
+                analyzer
+                    .into_installers()
+                    .into_iter()
+                    .map(move |installer| (installer, possible_installer_files.clone()))
+            })
+            .collect::<Vec<_>>();
+
+        // A 32-bit setup program often installs a 64-bit application, which the file alone
+        // does not show. Where the previous file reads the same way, its manifest's
+        // architecture was chosen on purpose and is kept.
+        let hinted = self
+            .urls
+            .iter()
+            .filter(|url| url.override_architecture().is_some())
+            .map(|url| url.inner().as_str())
+            .collect::<BTreeSet<_>>();
+        for (installer, _) in &mut detected {
+            if hinted.contains(installer.url.as_str()) {
+                continue;
+            }
+            let Some((architecture, previous_url)) =
+                stated_over_x86(installer, &manifests.installer)
+            else {
+                continue;
+            };
+            let analyzed = async {
+                let mut old = downloader.download([Url::from(previous_url)]).await?;
+                let results = old.analyze(previous_files).await?;
+                Ok::<_, Error>(
+                    results
+                        .into_values()
+                        .flat_map(|analyzer| analyzer.into_installers())
+                        .map(|old| old.architecture)
+                        .collect::<Vec<_>>(),
+                )
+            }
+            .await;
+            match analyzed {
+                Ok(old) if !old.is_empty() && old.iter().all(|a| *a == Architecture::X86) => {
+                    installer.architecture = architecture;
                 }
-                installers
+                Ok(_) => {}
+                Err(error) => warn!("previous installer not analyzed: {error}"),
+            }
+        }
+
+        let installers = detected
+            .into_iter()
+            .map(|(mut installer, possible_installer_files)| {
+                carry_over_nested_installer(
+                    &mut installer,
+                    &manifests.installer,
+                    &possible_installer_files,
+                );
+                carry_over_installer_type(&mut installer, &manifests.installer);
+                carry_over_chosen_fields(&mut installer, &manifests.installer);
+                installer
             })
             .collect();
 
@@ -622,6 +667,35 @@ fn suggest_release_notes_url(
     suggested
 }
 
+/// The architecture the previous manifest states for a new installer that reads as x86, with the
+/// previous installer's URL to check the claim against. Only when the URL names no architecture
+/// and every previous entry of the same type and scope states one and the same other one.
+fn stated_over_x86(
+    installer: &Installer,
+    previous_manifest: &InstallerManifest,
+) -> Option<(Architecture, DecodedUrl)> {
+    if installer.architecture != Architecture::X86
+        || Architecture::from_url(installer.url.as_str()).is_some()
+    {
+        return None;
+    }
+    let alike = previous_manifest
+        .installers
+        .iter()
+        .filter(|previous| {
+            let previous_type = previous.r#type.or(previous_manifest.r#type);
+            let same_type = previous_type == installer.r#type
+                || (is_exe_or_portable(previous_type) && is_exe_or_portable(installer.r#type));
+            let previous_scope = previous.scope.or(previous_manifest.scope);
+            same_type && (installer.scope.is_none() || previous_scope == installer.scope)
+        })
+        .collect::<Vec<_>>();
+    let first = alike.first()?;
+    let stated = first.architecture;
+    (stated != Architecture::X86 && alike.iter().all(|previous| previous.architecture == stated))
+        .then(|| (stated, first.url.clone()))
+}
+
 /// Fills in the nested installer of a zip installer that couldn't be detected, such as when the zip
 /// contains more than one executable, from the previous zip installer. A nested exe installer or
 /// portable keeps the previous choice between the two, as [`carry_over_installer_type`] does.
@@ -881,7 +955,7 @@ mod tests {
 
     use super::{
         carry_over_chosen_fields, carry_over_installer_type, carry_over_nested_installer,
-        fix_relative_path, suggest_release_notes_url,
+        fix_relative_path, stated_over_x86, suggest_release_notes_url,
     };
 
     #[rstest]
@@ -935,6 +1009,33 @@ mod tests {
                 portable_command_alias: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn keeps_a_stated_architecture_only_over_a_detected_x86() {
+        let previous = InstallerManifest {
+            installers: vec![typed_installer(Architecture::X64, InstallerType::Inno)],
+            ..InstallerManifest::default()
+        };
+        let new = typed_installer(Architecture::X86, InstallerType::Inno);
+        assert_eq!(
+            stated_over_x86(&new, &previous).map(|(architecture, _)| architecture),
+            Some(Architecture::X64)
+        );
+
+        let other_type = typed_installer(Architecture::X86, InstallerType::Msi);
+        assert_eq!(stated_over_x86(&other_type, &previous), None);
+        let detected_x64 = typed_installer(Architecture::X64, InstallerType::Inno);
+        assert_eq!(stated_over_x86(&detected_x64, &previous), None);
+
+        let both = InstallerManifest {
+            installers: vec![
+                typed_installer(Architecture::X64, InstallerType::Inno),
+                typed_installer(Architecture::X86, InstallerType::Inno),
+            ],
+            ..InstallerManifest::default()
+        };
+        assert_eq!(stated_over_x86(&new, &both), None);
     }
 
     fn typed_installer(architecture: Architecture, r#type: InstallerType) -> Installer {

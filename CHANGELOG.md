@@ -7,6 +7,8 @@ All notable changes to PkgScout are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- A setup program that reads as x86 keeps the architecture the current manifest states, when the previous file reads the same way.
+- An update whose file is named for an older version than the release is held for review.
 - The `Update plan` workflow now syncs the bot's fork of winget-pkgs with
   upstream before submitting, and deletes the fork's branches whose pull
   request was merged (`sync`, `cleanup --only-merged --all`).

@@ -140,6 +140,38 @@ fn collect_names(value: &serde_yaml::Value, names: &mut BTreeSet<String>) {
     }
 }
 
+/// The first `x.y.z` number in `name`.
+fn triple(name: &str) -> Option<[u64; 3]> {
+    name.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find_map(|token| {
+            let mut parts = token.split('.').filter(|part| !part.is_empty());
+            let numbers = [parts.next()?, parts.next()?, parts.next()?];
+            let mut out = [0; 3];
+            for (slot, number) in out.iter_mut().zip(numbers) {
+                *slot = number.parse().ok()?;
+            }
+            Some(out)
+        })
+}
+
+/// A file named for an older release of the same major version, such as `App_v6.6.1.exe`
+/// attached to the 6.7.0 release.
+fn stale_file_version(manifest: &str) -> Option<String> {
+    let value: serde_yaml::Value = serde_yaml::from_str(manifest).ok()?;
+    let version = value.get("PackageVersion")?.as_str()?;
+    let wanted = triple(version)?;
+    value
+        .get("Installers")?
+        .as_sequence()?
+        .iter()
+        .filter_map(|entry| entry.get("InstallerUrl")?.as_str()?.rsplit('/').next())
+        .find(|name| {
+            !name.contains(version)
+                && triple(name).is_some_and(|found| found[0] == wanted[0] && found < wanted)
+        })
+        .map(|name| format!("the file {name} is named for an older version than {version}"))
+}
+
 /// Settings the current manifest has and the new one lacks.
 pub fn lost_fields(current: &str, new: &str) -> Vec<String> {
     let (Ok(old), Ok(now)) = (field_names(current), field_names(new)) else {
@@ -296,6 +328,9 @@ pub fn check(current_manifest: &Path, generated_manifest: &Path) -> Result<Optio
                 "settings of the current manifest are missing: {}",
                 lost.join(", ")
             ));
+        }
+        if let Some(note) = stale_file_version(&new_text) {
+            found.push(note);
         }
         if let Some(note) = dotnet_runtime_note(current_manifest, &new_text) {
             found.push(note);
@@ -566,5 +601,18 @@ ManifestType: installer
             Some(true)
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_named_for_an_older_release_is_flagged() {
+        let manifest = |name: &str| {
+            format!(
+                "PackageVersion: 6.7.0\nInstallers:\n- InstallerUrl: https://x.test/v6.7.0/{name}\n"
+            )
+        };
+        assert!(stale_file_version(&manifest("App_v6.6.1_Windows.exe")).is_some());
+        assert!(stale_file_version(&manifest("App_v6.7.0_Windows.exe")).is_none());
+        assert!(stale_file_version(&manifest("App-electron-30.0.1.exe")).is_none());
+        assert!(stale_file_version(&manifest("App_Windows.exe")).is_none());
     }
 }
