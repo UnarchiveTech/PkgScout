@@ -54,7 +54,7 @@ jobs:
       # changed, the toolchain, Rust cache and build are skipped.
       - name: Restore built binary
         id: bin
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/release/pkgscout
           key: pkgscout-${{ runner.os }}-${{ hashFiles('src/**', 'crates/**', 'build.rs', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
@@ -67,6 +67,15 @@ jobs:
       - name: Build
         if: steps.bin.outputs.cache-hit != 'true'
         run: cargo build --release --locked
+
+      # Saved here, not in a post step: the Rust cache's own post step cleans
+      # target/ and would delete the binary first.
+      - name: Save built binary
+        if: steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release/pkgscout
+          key: ${{ steps.bin.outputs.cache-primary-key }}
 
       - name: Clone winget-pkgs
         run: git clone --depth=1 --quiet https://github.com/microsoft/winget-pkgs.git ../winget-pkgs

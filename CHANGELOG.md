@@ -7,6 +7,7 @@ All notable changes to PkgScout are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- Workflows save the built program right after building, so a run after a dependency change no longer loses it.
 - `park` closes pull requests that have had a validation error for a day, without a comment, and the status issue lists them for review.
 - A setup program that reads as x86 keeps the architecture the current manifest states, when the previous file reads the same way.
 - An update on another pre-release channel than the package has used (alpha to beta) is opened as a draft pull request.
