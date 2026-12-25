@@ -6,7 +6,10 @@ use cynic::{GraphQlResponse, MutationBuilder, http::ReqwestExt};
 use url::Url;
 
 use super::{
-    super::{GitHubError, client::GitHub},
+    super::{
+        GitHubError,
+        client::{GitHub, RepositoryData},
+    },
     GRAPHQL_URL, github_schema as schema,
 };
 use crate::engine::terminal::{Hyperlinkable, SUPPORTS_HYPERLINKS, success};
@@ -96,20 +99,21 @@ pub struct CreatePullRequestInput<'a> {
 impl GitHub {
     pub async fn create_pull_request(
         &self,
-        repository_id: &cynic::Id,
+        upstream: &RepositoryData,
         fork_id: &cynic::Id,
         fork_ref_name: &str,
-        branch_name: &str,
         title: &str,
         body: &str,
+        draft: bool,
     ) -> Result<PullRequest, GitHubError> {
         let operation = CreatePullRequest::build(CreatePullRequestVariables {
             input: CreatePullRequestInput::builder()
-                .base_ref_name(branch_name)
+                .base_ref_name(&upstream.default_branch_name)
                 .body(body)
                 .head_ref_name(fork_ref_name)
                 .head_repository_id(fork_id)
-                .repository_id(repository_id)
+                .repository_id(&upstream.id)
+                .draft(draft)
                 .title(title)
                 .build(),
         });

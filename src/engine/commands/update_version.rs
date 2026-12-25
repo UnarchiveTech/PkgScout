@@ -164,6 +164,8 @@ pub struct PreparedUpdate {
     pub replace_version: Option<PackageVersion>,
     pub changes: Changes,
     pub written_dir: Option<PathBuf>,
+    /// Open the pull request as a draft, for a person to check before it goes on.
+    pub draft: bool,
 }
 
 impl UpdateVersion {
@@ -448,6 +450,7 @@ impl UpdateVersion {
         );
 
         Ok(Some(PreparedUpdate {
+            draft: false,
             versions: package.versions().clone(),
             replace_version,
             changes,
@@ -509,6 +512,7 @@ impl UpdateVersion {
             .issue_resolves(&self.resolves)
             .maybe_created_with(self.created_with.as_deref())
             .maybe_created_with_url(self.created_with_url.as_ref())
+            .draft(prepared.draft)
             .send()
             .await?;
 

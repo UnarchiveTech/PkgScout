@@ -897,6 +897,16 @@ fn handle_item(
             None => "shape not checked (current manifest not in the winget-pkgs clone)",
         };
 
+    let channel_note = crate::shape::newest_installer_manifest(options.repo_root, &item.package_id)
+        .and_then(|current| {
+            let previous = current.parent()?.file_name()?.to_str()?;
+            crate::version::channel_change(&item.package_id, previous, &item.version)
+        });
+    if let Some(note) = &channel_note {
+        eprintln!("{label}: opening as a draft: {note}");
+        prepared.draft = true;
+    }
+
     let link_notes = crate::infolinks::repair_changes(&mut prepared.changes, Some(ctx.token));
     for note in &link_notes {
         eprintln!("{label}: {note}");
@@ -923,11 +933,14 @@ fn handle_item(
 
     summary.submitted += 1;
     let mut detail = format!("submitted; {shape_note}");
-    for note in carried.iter().chain(&link_notes) {
+    let draft_note = channel_note.map(|note| format!("opened as a draft: {note}"));
+    for note in carried.iter().chain(&link_notes).chain(&draft_note) {
         detail.push_str(&format!("; {note}"));
     }
     eprintln!("{label}: submitted {pr_url}");
-    if let (true, Some(login)) = (options.close_superseded, options.my_login) {
+    // A draft does not replace anything until a person has looked at it.
+    if let (true, false, Some(login)) = (options.close_superseded, prepared.draft, options.my_login)
+    {
         match crate::prcheck::close_superseded(
             options.target_repo,
             &item.package_id,

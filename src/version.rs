@@ -188,6 +188,34 @@ where
     best
 }
 
+/// The pre-release channel a version names: `1.0.0-beta01` gives `beta`.
+fn channel(version: &str) -> Option<&'static str> {
+    const CHANNELS: [&str; 10] = [
+        "alpha", "beta", "rc", "preview", "pre", "nightly", "canary", "dev", "insiders", "unstable",
+    ];
+    version
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find_map(|word| CHANNELS.into_iter().find(|channel| *channel == word))
+}
+
+/// Why `new` is on another pre-release channel than the package has used: another one than
+/// `previous` names, or a beta or release candidate for an `.Alpha` package (and the reverse).
+/// A stable version is left to the version style check.
+pub fn channel_change(package_id: &str, previous: &str, new: &str) -> Option<String> {
+    let now = channel(new)?;
+    if channel(previous) != Some(now) {
+        return Some(format!(
+            "release channel changed: the previous version is {previous}, the new one {new}"
+        ));
+    }
+    let named = package_id.rsplit('.').next()?.to_ascii_lowercase();
+    (matches!(named.as_str(), "alpha" | "beta")
+        && matches!(now, "alpha" | "beta" | "rc")
+        && named != now)
+        .then(|| format!("release channel differs: {new} is offered to {package_id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +356,16 @@ mod tests {
         assert!(is_newer("8.4.3", "8.2.3"));
         assert!(!is_newer("8.2.3", "8.4.3"));
         assert!(!is_newer("", "8.2.3"));
+    }
+
+    #[test]
+    fn a_change_of_channel_is_noticed() {
+        let blink = "prayag17.Blink.Alpha";
+        assert!(channel_change(blink, "1.0.0-alpha04", "1.0.0-beta01").is_some());
+        assert!(channel_change(blink, "1.0.0-beta01", "1.0.0-beta02").is_some());
+        assert!(channel_change(blink, "1.0.0-alpha03", "1.0.0-alpha04").is_none());
+        assert!(channel_change("A.B", "1.0.0-beta.1", "1.0.0-rc.1").is_some());
+        assert!(channel_change("A.B", "1.2.0", "1.3.0").is_none());
+        assert!(channel_change("A.B.Preview", "2.0-rc.1", "2.0-rc.2").is_none());
     }
 }

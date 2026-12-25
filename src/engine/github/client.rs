@@ -545,15 +545,15 @@ impl GitHub {
                 .create()
                 .await?;
             self.create_pull_request(
-                &winget_pkgs.id,
+                winget_pkgs,
                 &fork.id,
                 &format!("{}:{}", fork.owner, pull_request_branch.name),
-                &winget_pkgs.default_branch_name,
                 &commit_title,
                 &pull_request_body()
                     .issue_resolves(issue_resolves)
                     .alternative_text(reason)
                     .build(),
+                false,
             )
             .await
         }
@@ -580,13 +580,18 @@ impl GitHub {
         issue_resolves: &[NonZeroU32],
         created_with: Option<&str>,
         created_with_url: Option<&DecodedUrl>,
+        #[builder(default)] draft: bool,
     ) -> Result<create_pull_request::PullRequest, GitHubError> {
         let (current_user, winget_pkgs) =
             tokio::try_join!(self.get_username(), self.get_winget_pkgs().send())?;
         let fork = self.get_winget_pkgs().owner(&current_user).send().await?;
         let branch_name = branch_name(identifier, version);
         let pull_request_branch = self
-            .create_branch(&fork.id, &branch_name, winget_pkgs.default_branch_oid)
+            .create_branch(
+                &fork.id,
+                &branch_name,
+                winget_pkgs.default_branch_oid.clone(),
+            )
             .await?;
         let result = async {
             let commit_title =
@@ -622,16 +627,16 @@ impl GitHub {
                 .create()
                 .await?;
             self.create_pull_request(
-                &winget_pkgs.id,
+                &winget_pkgs,
                 &fork.id,
                 &format!("{current_user}:{}", pull_request_branch.name),
-                &winget_pkgs.default_branch_name,
                 &commit_title,
                 &pull_request_body()
                     .issue_resolves(issue_resolves)
                     .maybe_created_with(created_with)
                     .maybe_created_with_url(created_with_url)
                     .build(),
+                draft,
             )
             .await
         }
