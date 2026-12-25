@@ -7,6 +7,7 @@ mod applyrun;
 mod assets;
 mod brewcand;
 mod candidate;
+mod carry;
 mod commands;
 mod config;
 mod coverage;

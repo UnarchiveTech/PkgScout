@@ -47,6 +47,9 @@ All notable changes to PkgScout are listed here. The format follows
   link points at the current file, and other dead links are left out.
 - The scheduled run keeps the bot's profile page up to date with its merged
   and open pull request counts.
+- Settings the new manifest would lose, such as dependencies or switches, are
+  copied from the current one when the installers are otherwise the same,
+  instead of holding the update.
 - A scheduled run submits up to 25 pull requests, up to 50 open at once
   (before: 10 and 20).
 - The scheduled plan run starts at minute 17, away from GitHub's busiest time.

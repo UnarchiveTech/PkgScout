@@ -670,15 +670,26 @@ async fn dry_run_single_async(
         outcome = update.prepare(github).await.map_err(|e| format!("{e:#}"));
     }
 
-    if let Err(err) = outcome {
-        let detail = format_failure(err, tries);
-        eprintln!("{label}: failed ({detail})");
-        return ("failed".into(), detail);
-    }
+    let mut prepared = match outcome {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            let detail = format_failure(err, tries);
+            eprintln!("{label}: failed ({detail})");
+            return ("failed".into(), detail);
+        }
+    };
 
     let Some(generated) = crate::shape::find_installer_manifest(dir) else {
         return ("failed".into(), "generated no installer manifest".into());
     };
+
+    if let Some(note) = crate::shape::newest_installer_manifest(options.repo_root, &item.package_id)
+        .and_then(|current| {
+            crate::carry::carry_settings(&mut prepared.changes, &generated, &current)
+        })
+    {
+        eprintln!("{label}: {note}");
+    }
 
     if let Err(why) = crate::manifestcheck::validate_dir(dir) {
         eprintln!("{label}: held: {why}");
@@ -849,6 +860,14 @@ fn handle_item(
         );
     };
 
+    let carried = crate::shape::newest_installer_manifest(options.repo_root, &item.package_id)
+        .and_then(|current| {
+            crate::carry::carry_settings(&mut prepared.changes, &generated, &current)
+        });
+    if let Some(note) = &carried {
+        eprintln!("{label}: {note}");
+    }
+
     if let Err(why) = crate::manifestcheck::validate_dir(dir) {
         eprintln!("{label}: held: {why}");
         summary.review += 1;
@@ -904,7 +923,7 @@ fn handle_item(
 
     summary.submitted += 1;
     let mut detail = format!("submitted; {shape_note}");
-    for note in &link_notes {
+    for note in carried.iter().chain(&link_notes) {
         detail.push_str(&format!("; {note}"));
     }
     eprintln!("{label}: submitted {pr_url}");
