@@ -713,17 +713,24 @@ pub fn open_by_others<'a>(
     })
 }
 
-/// Open or merged PRs that already add this version.
+/// Whether an earlier PR for a version rules out another one: it is open or merged, or it is
+/// yours and was closed (parked after a validation error, or closed by hand).
+pub fn rules_out_resubmission(hit: &PrHit, my_login: Option<&str>) -> bool {
+    hit.status() != "closed" || my_login.is_some_and(|login| is_login(login, &hit.author))
+}
+
+/// PRs that already add this version and rule out another one.
 pub fn update_prs(
     target_repo: &str,
     package_id: &str,
     version: &str,
     token: Option<&str>,
+    my_login: Option<&str>,
 ) -> anyhow::Result<Vec<PrHit>> {
     Ok(package_prs(target_repo, package_id, token)?
         .into_iter()
         .filter(|hit| is_update_pr(&hit.title, package_id, version))
-        .filter(|hit| hit.status() != "closed")
+        .filter(|hit| rules_out_resubmission(hit, my_login))
         .collect())
 }
 
@@ -1066,10 +1073,9 @@ pub fn judge_history(
     version: &str,
     rules: &HistoryRules,
 ) -> History {
-    if let Some(hit) = hits
-        .iter()
-        .find(|hit| is_update_pr(&hit.title, package_id, version) && hit.status() != "closed")
-    {
+    if let Some(hit) = hits.iter().find(|hit| {
+        is_update_pr(&hit.title, package_id, version) && rules_out_resubmission(hit, rules.my_login)
+    }) {
         return History::Duplicate(hit.clone());
     }
     let mine = |hit: &&PrHit| {
@@ -1484,5 +1490,21 @@ mod tests {
             .map(|pr| pr.number)
             .collect();
         assert_eq!(numbers, [3, 2]);
+    }
+
+    #[test]
+    fn a_closed_request_of_your_own_rules_the_version_out() {
+        let hit = |state: &str, author: &str| PrHit {
+            number: 1,
+            title: "New version: A.B version 1.0".to_string(),
+            state: state.to_string(),
+            author: author.to_string(),
+            url: "u".to_string(),
+        };
+        let me = Some("me,my-bot");
+        assert!(rules_out_resubmission(&hit("closed", "my-bot"), me));
+        assert!(!rules_out_resubmission(&hit("closed", "someone"), me));
+        assert!(rules_out_resubmission(&hit("open", "someone"), me));
+        assert!(!rules_out_resubmission(&hit("closed", "my-bot"), None));
     }
 }

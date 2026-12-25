@@ -69,8 +69,15 @@ pub fn verify_before_submit(
         crate::filecheck::still_available(&item.urls)?;
     }
     if settings.pr_check {
-        let hits = crate::prcheck::update_prs(target_repo, &item.package_id, &item.version, token)
-            .map_err(|error| format!("PR check failed (not submitting blind): {error}"))?;
+        let login = crate::settings().my_login();
+        let hits = crate::prcheck::update_prs(
+            target_repo,
+            &item.package_id,
+            &item.version,
+            token,
+            login.as_deref(),
+        )
+        .map_err(|error| format!("PR check failed (not submitting blind): {error}"))?;
         if let Some(hit) = hits.first() {
             return Err(format!("{} PR already exists: {}", hit.status(), hit.url));
         }
