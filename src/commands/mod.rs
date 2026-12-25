@@ -7,6 +7,7 @@ pub mod coverage;
 pub mod deadurls;
 pub mod doctor;
 pub mod macsign;
+pub mod park;
 pub mod plan;
 pub mod probe;
 pub mod rules;

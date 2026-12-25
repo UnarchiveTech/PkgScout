@@ -850,6 +850,186 @@ pub fn close_superseded(
     Ok(closed)
 }
 
+/// A label that says validation failed, so the PR does not move without a person.
+fn is_failure_label(name: &str) -> bool {
+    name.ends_with("-Error")
+        || name.ends_with("-Failed")
+        || name.starts_with("Error-")
+        || name == "Validation-Certificate-Root"
+}
+
+/// One of the bot's pull requests, with what decides whether it is stuck.
+#[derive(Debug, Clone, Default)]
+pub struct OwnPr {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    pub draft: bool,
+    pub approved: bool,
+    /// Someone reopened it, so it is wanted open.
+    pub reopened: bool,
+    pub closed_at: Option<String>,
+    /// Failure labels it has now.
+    pub failures: Vec<String>,
+    /// When the first of those labels was added.
+    pub failing_since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn own_pr(node: &serde_json::Value) -> Option<OwnPr> {
+    let text = |key: &str| node.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let list = |path: &str| {
+        node.pointer(path)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+    };
+    let labels: Vec<&str> = list("/labels/nodes")
+        .filter_map(|label| label.get("name")?.as_str())
+        .collect();
+    let failures: Vec<String> = labels
+        .iter()
+        .filter(|name| is_failure_label(name))
+        .map(|name| name.to_string())
+        .collect();
+    let mut failing_since = None;
+    let mut reopened = false;
+    for event in list("/timelineItems/nodes") {
+        if event.get("__typename").and_then(|v| v.as_str()) == Some("ReopenedEvent") {
+            reopened = true;
+            continue;
+        }
+        let Some(name) = event.pointer("/label/name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let added = event
+            .get("createdAt")
+            .and_then(|v| v.as_str())
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc));
+        if failures.iter().any(|failure| failure == name) {
+            failing_since = failing_since.into_iter().chain(added).min();
+        }
+    }
+    Some(OwnPr {
+        number: node.get("number")?.as_u64()?,
+        title: text("title").to_string(),
+        url: text("url").to_string(),
+        state: text("state").to_string(),
+        draft: node.get("isDraft").and_then(|v| v.as_bool()) == Some(true),
+        approved: text("reviewDecision") == "APPROVED" || labels.contains(&"Moderator-Approved"),
+        reopened,
+        closed_at: node
+            .get("closedAt")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        failures,
+        failing_since,
+    })
+}
+
+/// The newest pull requests `login` opened in `target_repo`, in any state.
+pub fn own_prs(target_repo: &str, login: &str, token: &str) -> anyhow::Result<Vec<OwnPr>> {
+    if target_repo
+        .parse::<crate::engine::github::Repository>()
+        .is_err()
+    {
+        anyhow::bail!("invalid target_repo: {target_repo}");
+    }
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        anyhow::bail!("invalid login: {login}");
+    }
+    let query = "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after:$after){nodes{... on PullRequest{number title url state isDraft closedAt reviewDecision labels(first:30){nodes{name}} timelineItems(itemTypes:[LABELED_EVENT,REOPENED_EVENT],last:60){nodes{__typename ... on LabeledEvent{createdAt label{name}}}}}}pageInfo{hasNextPage endCursor}}}";
+    let search = format!("repo:{target_repo} is:pr author:{login} sort:created-desc");
+    let mut found = Vec::new();
+    let mut after = serde_json::Value::Null;
+    for _ in 0..4 {
+        let data = graphql(
+            query,
+            serde_json::json!({ "q": search, "after": after }),
+            token,
+        )?;
+        let page = data
+            .pointer("/search")
+            .ok_or_else(|| anyhow::anyhow!("no search result in answer"))?;
+        found.extend(
+            page.pointer("/nodes")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(own_pr),
+        );
+        if page.pointer("/pageInfo/hasNextPage") != Some(&serde_json::Value::Bool(true)) {
+            break;
+        }
+        after = page
+            .pointer("/pageInfo/endCursor")
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(found)
+}
+
+/// Open pull requests that have failed validation for at least `hours` and that nobody has
+/// approved, reopened, drafted or listed in `keep`.
+pub fn stuck<'a>(
+    prs: &'a [OwnPr],
+    now: chrono::DateTime<chrono::Utc>,
+    hours: i64,
+    keep: &[u64],
+) -> Vec<&'a OwnPr> {
+    prs.iter()
+        .filter(|pr| pr.state == "OPEN" && !pr.draft && !pr.approved && !pr.reopened)
+        .filter(|pr| !keep.contains(&pr.number))
+        .filter(|pr| {
+            pr.failing_since
+                .is_some_and(|since| now - since >= chrono::Duration::hours(hours))
+        })
+        .collect()
+}
+
+/// The package a title such as `New version: Foo.Bar version 1.2` names.
+fn title_package(title: &str) -> Option<String> {
+    title
+        .split_once(':')?
+        .1
+        .split_whitespace()
+        .find(|word| word.contains('.'))
+        .map(str::to_ascii_lowercase)
+}
+
+/// Closed, unmerged pull requests with a failure label whose package has no later pull
+/// request: the ones still worth a look, newest first.
+pub fn review_list(prs: &[OwnPr], now: chrono::DateTime<chrono::Utc>, days: i64) -> Vec<&OwnPr> {
+    prs.iter()
+        .filter(|pr| pr.state == "CLOSED" && !pr.failures.is_empty())
+        .filter(|pr| {
+            pr.closed_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| {
+                    now - at.with_timezone(&chrono::Utc) <= chrono::Duration::days(days)
+                })
+        })
+        .filter(|pr| {
+            !prs.iter().any(|later| {
+                later.number > pr.number && title_package(&later.title) == title_package(&pr.title)
+            })
+        })
+        .collect()
+}
+
+/// Close a pull request without a comment. Its branch stays, so it can be reopened.
+pub fn close_pr(target_repo: &str, number: u64, token: &str) -> anyhow::Result<()> {
+    github_write(
+        "PATCH",
+        &format!("https://api.github.com/repos/{target_repo}/pulls/{number}"),
+        serde_json::json!({ "state": "closed" }),
+        token,
+    )
+}
+
 /// What the package's PR history says about planning this version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum History {
@@ -1250,5 +1430,59 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn only_old_unapproved_failures_are_stuck() {
+        let node = |number: u64, extra: &str, labels: &str| {
+            let text = format!(
+                r#"{{"number":{number},"title":"New version: A.B version 1","url":"u","state":"OPEN"{extra},
+                "labels":{{"nodes":[{labels}]}},
+                "timelineItems":{{"nodes":[{{"__typename":"LabeledEvent","createdAt":"2026-01-01T00:00:00Z","label":{{"name":"Validation-Executable-Error"}}}}]}}}}"#
+            );
+            own_pr(&serde_json::from_str(&text).unwrap()).unwrap()
+        };
+        let error = r#"{"name":"Validation-Executable-Error"}"#;
+        let approved = format!(r#"{error},{{"name":"Moderator-Approved"}}"#);
+        let prs = [
+            node(1, "", error),
+            node(2, r#","isDraft":true"#, error),
+            node(3, "", &approved),
+            node(4, "", r#"{"name":"Validation-Completed"}"#),
+            node(5, "", error),
+        ];
+        let at = |text: &str| {
+            chrono::DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let late = stuck(&prs, at("2026-01-02T01:00:00Z"), 24, &[5]);
+        assert_eq!(late.iter().map(|pr| pr.number).collect::<Vec<_>>(), [1]);
+        assert!(stuck(&prs, at("2026-01-01T23:00:00Z"), 24, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_review_list_leaves_out_replaced_requests() {
+        let closed = |number: u64, title: &str| OwnPr {
+            number,
+            title: title.to_string(),
+            state: "CLOSED".to_string(),
+            closed_at: Some("2026-01-02T00:00:00Z".to_string()),
+            failures: vec!["Validation-Executable-Error".to_string()],
+            ..OwnPr::default()
+        };
+        let prs = [
+            closed(3, "New version: A.B version 2"),
+            closed(2, "New version: C.D version 1"),
+            closed(1, "New version: A.B version 1"),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-03T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let numbers: Vec<u64> = review_list(&prs, now, 30)
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(numbers, [3, 2]);
     }
 }

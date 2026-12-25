@@ -184,6 +184,7 @@ Automated Update Pipeline:
   sweep           Sweep upstream versions and emit packages that are behind
   plan            Check sweep results and write update commands (never submits)
   apply           Generate manifests and submit PRs for checked plan items (dry run unless --yes)
+  park            Close pull requests stuck on a validation error (dry run unless --yes)
   dead-urls       Track dead installer URLs and optionally remove dead versions (--apply)
   coverage        Classify packages by who updates them from merged PR history
   brew-candidates List popular projects with a macOS installer and no Homebrew cask
@@ -349,6 +350,8 @@ enum Command {
     Vanity(commands::vanity::VanityArgs),
     /// Generate manifests and submit PRs for checked plan items (dry run unless --yes)
     Apply(commands::apply::ApplyArgs),
+    /// Close pull requests stuck on a validation error (dry run unless --yes)
+    Park(commands::park::ParkArgs),
 
     /// Convert package definitions (TypeScript `defineShard({...})` or
     /// JSON files) into source rules for packages on ordinary websites
@@ -1170,6 +1173,7 @@ fn dispatch_command(command: Command, exit_code: &mut u8) -> Result<()> {
             *exit_code = commands::apply::run(args)?;
             Ok(())
         }
+        Command::Park(args) => commands::park::run(args),
         Command::DeadUrls(args) => {
             *exit_code = commands::deadurls::run(args)?;
             Ok(())

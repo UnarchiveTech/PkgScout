@@ -157,6 +157,19 @@ jobs:
       # Off unless AUTO_SUBMIT is `true`; the secret is used by this step and
       # the status step only. At most 25 PRs, and none while the bot has many
       # open PRs or a poor recent record.
+      # A pull request that failed validation a day ago holds one of the few
+      # open slots. It is closed without a comment (its branch stays, so it can
+      # be reopened) and listed in the status issue for a later look. Reopened,
+      # approved, draft and kept pull requests are left alone.
+      - name: Close stuck pull requests
+        if: vars.AUTO_SUBMIT == 'true'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_LOGIN: ${{ vars.BOT_LOGIN || 'pkgscout-bot' }}
+          KEEP_OPEN: ${{ vars.KEEP_OPEN_PRS || '512654' }}
+        run: ./target/release/pkgscout park --login "$BOT_LOGIN" --keep "$KEEP_OPEN" --list data/parked.md --yes
+
       - name: Submit (up to 25 PRs)
         id: submit
         if: >-
@@ -449,6 +462,14 @@ jobs:
           "
             fi
           fi
+          parked=""
+          if [ -s data/parked.md ]; then
+            parked="### Closed after a validation error, to review
+          Reopen one when a slot is free, unless a newer version is out.
+
+          $(cat data/parked.md)
+          "
+          fi
           now=$(date -u '+%Y-%m-%d %H:%M UTC')
           body="Latest run: $RUN_URL ($now)
 
@@ -461,6 +482,7 @@ jobs:
 
           $outcomes
 
+          ${parked}
           ${submit_note}${problems:-Nothing needs attention.}
           PRs are opened by this workflow as the bot, at most 10 per run (AUTO_SUBMIT switches it off).
 
