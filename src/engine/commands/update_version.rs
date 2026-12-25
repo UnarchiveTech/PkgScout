@@ -390,6 +390,7 @@ impl UpdateVersion {
         installers: Vec<Installer>,
         replace_version: Option<PackageVersion>,
     ) -> Result<Option<PreparedUpdate>> {
+        let mut installers = installers;
         let manifests = package.manifests_mut().ok_or_else(|| {
             color_eyre::eyre::eyre!(
                 "no manifests loaded for {} {}",
@@ -398,6 +399,7 @@ impl UpdateVersion {
             )
         })?;
 
+        keep_one_release_date(&mut installers, &manifests.installer);
         manifests.installer.package_version = self.version.clone();
         manifests.installer.installers = installers;
 
@@ -700,6 +702,31 @@ fn stated_over_x86(
         .then(|| (stated, first.url.clone()))
 }
 
+/// Where the previous version states one release date for all its installers, the new one does
+/// too: the earliest, as a file uploaded again later would otherwise split the date per installer.
+fn keep_one_release_date(installers: &mut [Installer], previous_manifest: &InstallerManifest) {
+    let stated_once = previous_manifest.release_date.is_some()
+        || previous_manifest
+            .installers
+            .iter()
+            .map(|installer| installer.release_date)
+            .all_equal_value()
+            .is_ok_and(|date| date.is_some());
+    if !stated_once {
+        return;
+    }
+    let Some(earliest) = installers
+        .iter()
+        .filter_map(|installer| installer.release_date)
+        .min()
+    else {
+        return;
+    };
+    for installer in installers {
+        installer.release_date = Some(earliest);
+    }
+}
+
 /// Fills in the nested installer of a zip installer that couldn't be detected, such as when the zip
 /// contains more than one executable, from the previous zip installer. A nested exe installer or
 /// portable keeps the previous choice between the two, as [`carry_over_installer_type`] does.
@@ -959,7 +986,7 @@ mod tests {
 
     use super::{
         carry_over_chosen_fields, carry_over_installer_type, carry_over_nested_installer,
-        fix_relative_path, stated_over_x86, suggest_release_notes_url,
+        fix_relative_path, keep_one_release_date, stated_over_x86, suggest_release_notes_url,
     };
 
     #[rstest]
@@ -1013,6 +1040,39 @@ mod tests {
                 portable_command_alias: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn one_previous_release_date_stays_one() {
+        let dated = |architecture, date: &str| Installer {
+            release_date: date.parse().ok(),
+            ..typed_installer(architecture, InstallerType::Zip)
+        };
+        let previous = InstallerManifest {
+            installers: vec![dated(Architecture::X64, "2026-07-21")],
+            ..InstallerManifest::default()
+        };
+        let mut new = [
+            dated(Architecture::X64, "2026-10-16"),
+            dated(Architecture::Arm64, "2026-10-08"),
+        ];
+        keep_one_release_date(&mut new, &previous);
+        assert_eq!(new[0].release_date, "2026-10-08".parse().ok());
+        assert_eq!(new[1].release_date, new[0].release_date);
+
+        let split = InstallerManifest {
+            installers: vec![
+                dated(Architecture::X64, "2026-07-21"),
+                dated(Architecture::Arm64, "2026-07-22"),
+            ],
+            ..InstallerManifest::default()
+        };
+        let mut new = [
+            dated(Architecture::X64, "2026-10-16"),
+            dated(Architecture::Arm64, "2026-10-08"),
+        ];
+        keep_one_release_date(&mut new, &split);
+        assert_ne!(new[0].release_date, new[1].release_date);
     }
 
     #[test]
