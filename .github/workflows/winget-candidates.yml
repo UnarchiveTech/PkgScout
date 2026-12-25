@@ -1,0 +1,80 @@
+# Popular projects that Homebrew packages, publish a Windows file and have no
+# winget package. Reads public data only and submits nothing: the result is a
+# report you download from the run's artifacts.
+
+name: WinGet candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Projects whose releases are read (most installed first)"
+        default: "600"
+  schedule:
+    - cron: "41 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-candidates
+  cancel-in-progress: false
+
+jobs:
+  candidates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore built binary
+        id: bin
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release/pkgscout
+          key: pkgscout-${{ runner.os }}-${{ hashFiles('src/**', 'crates/**', 'build.rs', 'assets/**', 'Cargo.toml', 'Cargo.lock') }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.bin.outputs.cache-hit != 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.bin.outputs.cache-hit != 'true'
+      - name: Build
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: cargo build --release --locked
+
+      # Saved here, not in a post step: the Rust cache's own post step cleans
+      # target/ and would delete the binary first.
+      - name: Save built binary
+        if: steps.bin.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/release/pkgscout
+          key: ${{ steps.bin.outputs.cache-primary-key }}
+
+      # The package index lives in the state database the plan workflow
+      # keeps; this run only reads it.
+      - name: Restore state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/upstream_state.db
+          key: winget-state-candidates-${{ github.run_id }}
+          restore-keys: winget-state-
+
+      - name: Candidates
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LIMIT: ${{ inputs.limit || '600' }}
+        run: |
+          if [ ! -s data/upstream_state.db ]; then
+            echo "::error::No saved package index yet. Run the Update plan workflow first."
+            exit 1
+          fi
+          ./target/release/pkgscout winget-candidates --limit "$LIMIT" \
+            --out data/winget_candidates.csv | tee result.txt
+          cat result.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-candidates
+          path: data/winget_candidates.csv
+          retention-days: 30

@@ -177,11 +177,11 @@ pub fn add_formulae(index: &mut CaskIndex, json: &str) -> Result<()> {
     Ok(())
 }
 
-fn repo_pattern() -> Result<regex::Regex> {
+pub(crate) fn repo_pattern() -> Result<regex::Regex> {
     Ok(regex::Regex::new(r"github\.com/([^/\s]+)/([^/\s?#]+)")?)
 }
 
-fn github_repo_in(pattern: &regex::Regex, text: &str) -> Option<String> {
+pub(crate) fn github_repo_in(pattern: &regex::Regex, text: &str) -> Option<String> {
     let found = pattern.captures(text)?;
     let name = found[2].trim_end_matches(".git");
     Some(format!("{}/{}", &found[1], name).to_ascii_lowercase())

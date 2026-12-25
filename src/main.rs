@@ -39,6 +39,7 @@ mod tagpick;
 mod updatecheck;
 mod vanity;
 mod version;
+mod wingetcand;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -190,6 +191,7 @@ Automated Update Pipeline:
   brew-candidates List popular projects with a macOS installer and no Homebrew cask
   brew-sign       Check whether those macOS installers are signed and notarized (macOS only)
   scoop-candidates List popular projects with a Windows release and no Scoop manifest
+  winget-candidates List Homebrew projects with a Windows release and no winget package
 
 Diagnostics, Rules & Maintenance:
   doctor          Preflight before a batch run: git, clone, database, token, fork
@@ -413,6 +415,10 @@ enum Command {
     /// List popular GitHub projects that have a winget package and a Windows
     /// release but no Scoop manifest (writes a report; submits nothing)
     ScoopCandidates(commands::scoopcand::ScoopCandidatesArgs),
+
+    /// List projects Homebrew packages that publish a Windows file and have no
+    /// winget package (writes a report; submits nothing)
+    WingetCandidates(commands::wingetcand::WingetCandidatesArgs),
 
     /// Fetch every tag of every GitHub repository (git ls-remote, no API
     /// quota) for learning tag patterns. Oldest first, within a time budget,
@@ -1181,6 +1187,7 @@ fn dispatch_command(command: Command, exit_code: &mut u8) -> Result<()> {
         Command::BrewCandidates(args) => commands::brewcand::run(args),
         Command::BrewSign(args) => commands::macsign::run(args),
         Command::ScoopCandidates(args) => commands::scoopcand::run(args),
+        Command::WingetCandidates(args) => commands::wingetcand::run(args),
         Command::Coverage { db, offline, out } => {
             commands::coverage::run_coverage(db, offline, out)
         }

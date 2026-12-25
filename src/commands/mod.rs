@@ -15,3 +15,4 @@ pub mod scoopcand;
 pub mod stats;
 pub mod sweep;
 pub mod vanity;
+pub mod wingetcand;
