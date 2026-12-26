@@ -69,13 +69,33 @@ fn merged(current: &Value, new: Option<&Value>) -> Option<Value> {
         return Some(current.clone());
     };
     let (current, mut out) = (current.as_mapping()?, new.as_mapping()?.clone());
-    let before = out.len();
+    let mut added = false;
     for (key, value) in current {
-        if !out.contains_key(key) {
+        let Some(existing) = out.get_mut(key) else {
             out.insert(key.clone(), value.clone());
+            added = true;
+            continue;
+        };
+        added |= add_missing_items(value, existing);
+    }
+    added.then_some(Value::Mapping(out))
+}
+
+/// Adds the entries of a list such as `PackageDependencies` that `new` lost.
+/// An update can keep the list stated for all installers and drop the longer
+/// one an installer had of its own. Reports whether anything was added.
+fn add_missing_items(current: &Value, new: &mut Value) -> bool {
+    let (Some(current), Some(new)) = (current.as_sequence(), new.as_sequence_mut()) else {
+        return false;
+    };
+    let name = |item: &Value| item.get("PackageIdentifier").unwrap_or(item).clone();
+    let before = new.len();
+    for item in current {
+        if !new.iter().any(|other| name(other) == name(item)) {
+            new.push(item.clone());
         }
     }
-    (out.len() > before).then(|| Value::Mapping(out))
+    new.len() > before
 }
 
 /// The `new` installer manifest with the lost settings of `current`, and the
@@ -239,6 +259,61 @@ ManifestVersion: 1.10.0\r
         let switches = |index: usize| serde_yaml::to_string(&new[index]["InstallerSwitches"]);
         assert_eq!(switches(0).unwrap(), "Custom: /x86\n");
         assert_eq!(switches(1).unwrap(), "Silent: /S\nCustom: /x64\n");
+    }
+
+    #[test]
+    fn a_shorter_shared_list_does_not_replace_an_installers_own() {
+        let current = "PackageIdentifier: A.B
+PackageVersion: 1.0.0
+InstallerType: wix
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Git.Git
+Installers:
+- Architecture: x64
+  Dependencies:
+    PackageDependencies:
+    - PackageIdentifier: Git.Git
+    - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+  InstallerUrl: https://e.com/1.0.0/x64.msi
+  InstallerSha256: AA
+- Architecture: arm64
+  Dependencies:
+    PackageDependencies:
+    - PackageIdentifier: Git.Git
+    - PackageIdentifier: Microsoft.VCRedist.2015+.arm64
+  InstallerUrl: https://e.com/1.0.0/arm64.msi
+  InstallerSha256: BB
+ManifestType: installer
+ManifestVersion: 1.10.0
+";
+        let new = "PackageIdentifier: A.B
+PackageVersion: 2.0.0
+InstallerType: wix
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Git.Git
+Installers:
+- Architecture: x64
+  InstallerUrl: https://e.com/2.0.0/x64.msi
+  InstallerSha256: CC
+- Architecture: arm64
+  InstallerUrl: https://e.com/2.0.0/arm64.msi
+  InstallerSha256: DD
+ManifestType: installer
+ManifestVersion: 1.10.0
+";
+        let (out, copied) = carry(current, new).unwrap();
+        assert_eq!(copied, ["Dependencies"]);
+        let top: Mapping = serde_yaml::from_str(&out).unwrap();
+        for (entry, arch) in entries(&top).unwrap().iter().zip(["x64", "arm64"]) {
+            let own = serde_yaml::to_string(&entry["Dependencies"]).unwrap();
+            assert!(own.contains("Git.Git"), "{own}");
+            assert!(
+                own.contains(&format!("Microsoft.VCRedist.2015+.{arch}")),
+                "{own}"
+            );
+        }
     }
 
     #[test]
