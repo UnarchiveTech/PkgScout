@@ -933,23 +933,33 @@ fn previous_nested_files(
 }
 
 /// Points a nested file at the closest matching file in the new zip, as paths often contain the
-/// version.
+/// version. The path keeps the previous manifest's separator: zips list `bin/app.exe`, while a
+/// manifest may say `bin\app.exe`.
 fn fix_relative_path(
     nested_file: &NestedInstallerFiles,
     possible_installer_files: &[Utf8PathBuf],
 ) -> NestedInstallerFiles {
-    let relative_file_path = nested_file.relative_file_path.normalize();
-    if possible_installer_files.contains(&relative_file_path) {
+    let backslashes = nested_file.relative_file_path.as_str().contains('\\');
+    let unified = |path: &Utf8PathBuf| Utf8PathBuf::from(path.as_str().replace('\\', "/"));
+    let relative_file_path = unified(&nested_file.relative_file_path).normalize();
+    if possible_installer_files
+        .iter()
+        .any(|file| unified(file) == relative_file_path)
+    {
         return nested_file.clone();
     }
 
     possible_installer_files
         .iter()
-        .min_by_key(|file_path| levenshtein(file_path.as_str(), relative_file_path.as_str()))
+        .min_by_key(|file| levenshtein(unified(file).as_str(), relative_file_path.as_str()))
         .map_or_else(
             || nested_file.clone(),
-            |file_path| NestedInstallerFiles {
-                relative_file_path: file_path.clone(),
+            |file| NestedInstallerFiles {
+                relative_file_path: if backslashes {
+                    Utf8PathBuf::from(file.as_str().replace('/', "\\"))
+                } else {
+                    file.clone()
+                },
                 ..nested_file.clone()
             },
         )
@@ -1439,5 +1449,25 @@ mod tests {
             fix_relative_path(&nested_file, &possible_files).relative_file_path,
             "app_1.1.0/cli.exe"
         );
+    }
+
+    #[test]
+    fn a_nested_path_keeps_the_previous_separator() {
+        let possible_files = [
+            Utf8PathBuf::from("bin/limactl.exe"),
+            Utf8PathBuf::from("app_1.1.0/cli.exe"),
+        ];
+        let fixed = |path: &str| {
+            let nested_file = NestedInstallerFiles {
+                relative_file_path: Utf8PathBuf::from(path),
+                portable_command_alias: None,
+            };
+            fix_relative_path(&nested_file, &possible_files)
+                .relative_file_path
+                .to_string()
+        };
+
+        assert_eq!(fixed("bin\\limactl.exe"), "bin\\limactl.exe");
+        assert_eq!(fixed("app_1.0.0\\cli.exe"), "app_1.1.0\\cli.exe");
     }
 }
