@@ -60,6 +60,11 @@ jobs:
           key: winget-state-candidates-${{ github.run_id }}
           restore-keys: winget-state-
 
+      # Every installer link in winget-pkgs is read, so a package that lives
+      # under another repository or publisher is not listed as missing.
+      - name: Clone winget-pkgs
+        run: git clone --depth=1 --quiet https://github.com/microsoft/winget-pkgs.git ../winget-pkgs
+
       - name: Candidates
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -69,7 +74,7 @@ jobs:
             echo "::error::No saved package index yet. Run the Update plan workflow first."
             exit 1
           fi
-          ./target/release/pkgscout winget-candidates --limit "$LIMIT" \
+          ./target/release/pkgscout winget-candidates --limit "$LIMIT" --repo-root ../winget-pkgs \
             --out data/winget_candidates.csv | tee result.txt
           cat result.txt >> "$GITHUB_STEP_SUMMARY"
 

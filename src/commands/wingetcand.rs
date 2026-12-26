@@ -1,9 +1,10 @@
 //! `winget-candidates`: projects Homebrew packages that publish a Windows
 //! file and have no winget package. Writes a report; submits nothing.
 
-use crate::wingetcand::{self, Entry};
+use crate::wingetcand::{self, Entry, Published};
 use crate::*;
 use anyhow::Context;
+use rayon::prelude::*;
 
 const CASK_LIST_URL: &str = "https://formulae.brew.sh/api/cask.json";
 const FORMULA_LIST_URL: &str = "https://formulae.brew.sh/api/formula.json";
@@ -17,6 +18,9 @@ pub struct WingetCandidatesArgs {
     /// State database. Default: `db` in the config file
     #[arg(long)]
     pub db: Option<PathBuf>,
+    /// winget-pkgs clone. Default: `repo_root` in the config file
+    #[arg(long)]
+    pub repo_root: Option<PathBuf>,
     /// Report file
     #[arg(long, default_value = "data/winget_candidates.csv")]
     pub out: PathBuf,
@@ -35,7 +39,30 @@ fn download(url: &str) -> Result<String> {
         .into_string()?)
 }
 
+/// Every installer link of every version in a winget-pkgs clone.
+fn published(repo_root: &Path) -> Result<Published> {
+    let urls: Vec<String> = vanity::list_files(&repo_root.join("manifests"))
+        .into_par_iter()
+        .flat_map_iter(|(_, _, path)| {
+            let text = std::fs::read(path).unwrap_or_default();
+            vanity::parse_installers(&String::from_utf8_lossy(&text))
+                .into_iter()
+                .map(|(url, _)| url)
+        })
+        .collect();
+    anyhow::ensure!(
+        !urls.is_empty(),
+        "no installer links under {}; point --repo-root at a winget-pkgs clone",
+        repo_root.display()
+    );
+    Published::new(urls.iter().map(String::as_str))
+}
+
 pub fn run(args: WingetCandidatesArgs) -> Result<()> {
+    let repo_root = args
+        .repo_root
+        .unwrap_or_else(|| settings().repo_root.clone());
+    let winget_links = published(&repo_root)?;
     let token = settings()
         .token()
         .context("winget-candidates needs a GitHub token (GITHUB_TOKEN)")?;
@@ -105,7 +132,7 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
         "possible_winget_id",
         "release_url",
     ])?;
-    let mut found = 0usize;
+    let (mut found, mut already) = (0usize, 0usize);
     for (entry, node) in open.iter().zip(&nodes) {
         let repo_info = info.get(&entry.repo);
         let renamed = repo_info.map(|i| i.name_with_owner.to_ascii_lowercase());
@@ -125,6 +152,10 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
             .filter(|name| wingetcand::is_windows_file(name))
             .collect();
         if !recent || files.is_empty() {
+            continue;
+        }
+        if winget_links.has(entry, &files) {
+            already += 1;
             continue;
         }
         let tag = text("/latestRelease/tagName");
@@ -151,6 +182,7 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
     writer.flush()?;
     drop(writer);
     commit_tmp(&args.out)?;
+    eprintln!("winget-candidates: left out {already} that winget manifests already download");
     println!(
         "winget-candidates: {found} project(s) with a Windows file and no winget package -> {}",
         args.out.display()

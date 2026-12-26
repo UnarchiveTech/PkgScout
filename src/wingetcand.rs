@@ -181,6 +181,49 @@ pub fn requested_ids<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<&'a str> 
         .collect()
 }
 
+/// What the installer links of every winget manifest already download.
+#[derive(Debug, Default)]
+pub struct Published {
+    /// `owner/name` of the GitHub projects, lowercase.
+    repos: HashSet<String>,
+    /// File names, letters and digits only.
+    files: HashSet<String>,
+}
+
+impl Published {
+    pub fn new<'a>(urls: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let pattern = crate::brewcand::repo_pattern()?;
+        let mut published = Published::default();
+        for url in urls {
+            if let Some(repo) = crate::brewcand::github_repo_in(&pattern, url) {
+                published.repos.insert(repo);
+            }
+            let path = url.split(['?', '#']).next().unwrap_or_default();
+            published
+                .files
+                .insert(plain(path.rsplit('/').next().unwrap_or_default()));
+        }
+        Ok(published)
+    }
+
+    /// Whether winget already installs from this project, or a file of the same name that
+    /// carries the project's own name (a vendor's mirror of the release).
+    pub fn has(&self, entry: &Entry, windows_files: &[&str]) -> bool {
+        if self.repos.contains(&entry.repo) {
+            return true;
+        }
+        let repo_name = entry.repo.rsplit('/').next().unwrap_or_default();
+        let names: Vec<String> = [repo_name, entry.name.as_str()]
+            .iter()
+            .map(|name| plain(name))
+            .filter(|name| name.len() >= 3)
+            .collect();
+        windows_files.iter().map(|file| plain(file)).any(|file| {
+            names.iter().any(|name| file.contains(name.as_str())) && self.files.contains(&file)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +306,29 @@ mod tests {
             "New version: A.B version 2",
         ];
         assert_eq!(requested_ids(titles.into_iter()), ["rustdesk.rustdesk"]);
+    }
+
+    #[test]
+    fn a_project_winget_already_downloads_is_recognised() {
+        let published = Published::new(
+            [
+                "https://github.com/Azure/azure-cli/releases/download/v1/az.msi",
+                "https://vendor.test/dl/micro-2.0-win64.zip?x=1",
+                "https://vendor.test/Setup-x64.exe",
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let entry = |repo: &str| Entry {
+            repo: repo.to_string(),
+            kind: "formula",
+            name: repo.rsplit('/').next().unwrap_or_default().to_string(),
+            installs: 0,
+        };
+        assert!(published.has(&entry("azure/azure-cli"), &[]));
+        assert!(published.has(&entry("me/micro"), &["micro-2.0-win64.zip"]));
+        assert!(!published.has(&entry("me/micro"), &["micro-2.1-win64.zip"]));
+        // A file name that does not say which program it is proves nothing.
+        assert!(!published.has(&entry("me/tool"), &["Setup-x64.exe"]));
     }
 }

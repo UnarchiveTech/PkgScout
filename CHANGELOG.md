@@ -7,7 +7,7 @@ All notable changes to PkgScout are listed here. The format follows
 ## [Unreleased]
 
 ### Added
-- `winget-candidates` and a weekly workflow list popular Homebrew projects that publish a Windows file and have no winget package; flagged and already requested packages are left out.
+- `winget-candidates` and a weekly workflow list popular Homebrew projects that publish a Windows file and have no winget package; flagged, already requested and already downloaded projects are left out.
 - Installers keep one `ReleaseDate` where the previous version stated one, even when a release file was uploaded again later.
 - A version whose pull request you closed is not submitted again, so a parked request does not come back as a new one.
 - Workflows save the built program right after building, so a run after a dependency change no longer loses it.
