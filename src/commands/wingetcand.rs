@@ -10,6 +10,7 @@ const FORMULA_LIST_URL: &str = "https://formulae.brew.sh/api/formula.json";
 const CASK_COUNTS_URL: &str = "https://formulae.brew.sh/api/analytics/cask-install/365d.json";
 const FORMULA_COUNTS_URL: &str =
     "https://formulae.brew.sh/api/analytics/install-on-request/365d.json";
+const FLAGGED_PATH: &str = ".github/policies/flaggedPackages.yml";
 
 #[derive(clap::Args)]
 pub struct WingetCandidatesArgs {
@@ -53,6 +54,17 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
         .collect();
     let names = wingetcand::name_index(index.iter().map(|package| package.package_id.as_str()));
 
+    // Packages winget-pkgs removed for a reason, and ones someone already asks for. Without
+    // either list the report could propose them, so a failure stops the run.
+    let target = &settings().target_repo;
+    let flagged = wingetcand::flagged_words(&download(&format!(
+        "https://raw.githubusercontent.com/{target}/HEAD/{FLAGGED_PATH}"
+    ))?)?;
+    let open_prs = prcheck::open_prs(target, &token)?;
+    let requested = wingetcand::name_index(
+        wingetcand::requested_ids(open_prs.iter().map(|hit| hit.title.as_str())).into_iter(),
+    );
+
     let cask_counts = wingetcand::install_counts(&download(CASK_COUNTS_URL)?, "cask")?;
     let formula_counts = wingetcand::install_counts(&download(FORMULA_COUNTS_URL)?, "formula")?;
     let mut all = wingetcand::entries(&download(CASK_LIST_URL)?, "cask", &cask_counts)?;
@@ -64,6 +76,8 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
     let mut open: Vec<Entry> = wingetcand::by_popularity(all)
         .into_iter()
         .filter(|entry| !known.contains(&entry.repo))
+        .filter(|entry| !wingetcand::is_flagged(&flagged, entry))
+        .filter(|entry| wingetcand::possible_match(&requested, entry).is_none())
         .collect();
     eprintln!(
         "winget-candidates: {} Homebrew projects with no winget package by repository; checking the first {}",

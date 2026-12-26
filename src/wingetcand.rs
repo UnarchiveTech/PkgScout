@@ -130,6 +130,57 @@ pub fn possible_match<'a>(index: &'a HashMap<String, String>, entry: &Entry) -> 
         .map(String::as_str)
 }
 
+/// The words winget-pkgs flags in pull request titles: packages removed for a reason, from its
+/// `.github/policies/flaggedPackages.yml`.
+pub fn flagged_words(policy: &str) -> Result<Vec<String>> {
+    fn collect(value: &serde_yaml::Value, words: &mut Vec<String>) {
+        match value {
+            serde_yaml::Value::Mapping(map) => {
+                for (key, inner) in map {
+                    if key.as_str() == Some("titleContains")
+                        && let Some(word) = inner.get("pattern").and_then(|v| v.as_str())
+                    {
+                        words.push(plain(word));
+                    }
+                    collect(inner, words);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => {
+                items.iter().for_each(|item| collect(item, words));
+            }
+            _ => {}
+        }
+    }
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(policy).context("flagged package policy is not YAML")?;
+    let mut words = Vec::new();
+    collect(&value, &mut words);
+    words.retain(|word| word.len() >= 4);
+    anyhow::ensure!(!words.is_empty(), "flagged package policy lists no words");
+    Ok(words)
+}
+
+/// Whether the project or its Homebrew name holds a flagged word. Better to leave out one
+/// package too many than to propose a removed one.
+pub fn is_flagged(words: &[String], entry: &Entry) -> bool {
+    let (repo, name) = (plain(&entry.repo), plain(&entry.name));
+    words
+        .iter()
+        .any(|word| repo.contains(word.as_str()) || name.contains(word.as_str()))
+}
+
+/// The package identifiers that open `New package:` pull requests ask for.
+pub fn requested_ids<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    titles
+        .filter_map(|title| {
+            let (kind, rest) = title.split_once(':')?;
+            kind.trim()
+                .eq_ignore_ascii_case("new package")
+                .then(|| rest.split_whitespace().next())?
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +238,30 @@ mod tests {
             Some("Other.Git.LFS")
         );
         assert_eq!(possible_match(&index, &entry("a/zzz", "zzz")), None);
+    }
+
+    #[test]
+    fn flagged_and_requested_packages_are_recognised() {
+        let policy = "a:\n- or:\n  - titleContains:\n      pattern: GhostScript\n      isRegex: False\n  - bodyContains:\n      pattern: Other\n";
+        let words = flagged_words(policy).unwrap();
+        assert_eq!(words, ["ghostscript"]);
+        let entry = |repo: &str, name: &str| Entry {
+            repo: repo.to_string(),
+            kind: "formula",
+            name: name.to_string(),
+            installs: 0,
+        };
+        assert!(is_flagged(
+            &words,
+            &entry("artifexsoftware/ghostpdl-downloads", "ghostscript")
+        ));
+        assert!(!is_flagged(&words, &entry("me/tool", "tool")));
+        assert!(flagged_words("a: 1").is_err());
+
+        let titles = [
+            "New package: rustdesk.rustdesk version 1.5.0",
+            "New version: A.B version 2",
+        ];
+        assert_eq!(requested_ids(titles.into_iter()), ["rustdesk.rustdesk"]);
     }
 }
