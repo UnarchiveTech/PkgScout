@@ -18,6 +18,7 @@ mod extra_sources;
 mod fetch;
 mod filecheck;
 mod filelist;
+mod flagged;
 mod http;
 mod index;
 mod infolinks;

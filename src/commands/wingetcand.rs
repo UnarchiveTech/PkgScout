@@ -11,7 +11,6 @@ const FORMULA_LIST_URL: &str = "https://formulae.brew.sh/api/formula.json";
 const CASK_COUNTS_URL: &str = "https://formulae.brew.sh/api/analytics/cask-install/365d.json";
 const FORMULA_COUNTS_URL: &str =
     "https://formulae.brew.sh/api/analytics/install-on-request/365d.json";
-const FLAGGED_PATH: &str = ".github/policies/flaggedPackages.yml";
 
 #[derive(clap::Args)]
 pub struct WingetCandidatesArgs {
@@ -85,7 +84,8 @@ pub fn run(args: WingetCandidatesArgs) -> Result<()> {
     // either list the report could propose them, so a failure stops the run.
     let target = &settings().target_repo;
     let flagged = wingetcand::flagged_words(&download(&format!(
-        "https://raw.githubusercontent.com/{target}/HEAD/{FLAGGED_PATH}"
+        "https://raw.githubusercontent.com/{target}/HEAD/{}",
+        flagged::POLICY_PATH
     ))?)?;
     let open_prs = prcheck::open_prs(target, &token)?;
     let requested = wingetcand::name_index(

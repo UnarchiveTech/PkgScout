@@ -7,6 +7,8 @@ All notable changes to PkgScout are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- An update is skipped when any other package already lists the same installer file, not only its beta or parent package.
+- An update of a package on the winget-pkgs flagged list is skipped.
 - `winget-candidates` and a weekly workflow list popular Homebrew projects that publish a Windows file and have no winget package; flagged, already requested and already downloaded projects are left out.
 - Installers keep one `ReleaseDate` where the previous version stated one, even when a release file was uploaded again later.
 - A version whose pull request you closed is not submitted again, so a parked request does not come back as a new one.

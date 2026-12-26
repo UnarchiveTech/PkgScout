@@ -361,7 +361,7 @@ pub fn apply(items: &[PlanItem], state: &State, options: &ApplyOptions) -> Resul
 }
 
 /// The reason to skip when the generated installer file is already listed by
-/// a sibling package (the stable and the beta package of one project).
+/// another package (a beta channel, or the same app under another publisher).
 fn duplicate_file(
     repo_root: &std::path::Path,
     package_id: &str,
@@ -383,7 +383,7 @@ fn duplicate_file(
             "the installer files did not change since version {version}"
         ));
     }
-    let other = crate::shape::sibling_with_hash(repo_root, package_id, &hashes)?;
+    let other = crate::shape::other_package_with_hash(repo_root, package_id, &hashes)?;
     Some(format!("the same installer file is already in {other}"))
 }
 
@@ -636,6 +636,11 @@ async fn dry_run_single_async(
     label: &str,
     options: &ApplyOptions<'_>,
 ) -> (String, String) {
+    if let Some(why) = crate::flagged::reason(options.repo_root, &item.package_id, &item.version) {
+        eprintln!("{label}: skip: {why}");
+        return ("skipped".into(), why);
+    }
+
     let mut update = match UpdateVersion::for_apply(
         &item.package_id,
         &item.version,
@@ -816,6 +821,12 @@ fn handle_item(
     summary: &mut ApplySummary,
 ) -> (String, String, Option<String>) {
     let options = ctx.options;
+    if let Some(why) = crate::flagged::reason(options.repo_root, &item.package_id, &item.version) {
+        eprintln!("{label}: skip: {why}");
+        summary.skipped += 1;
+        return ("skipped".into(), why, None);
+    }
+
     let mut update = match UpdateVersion::for_apply(
         &item.package_id,
         &item.version,

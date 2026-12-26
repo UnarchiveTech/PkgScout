@@ -10,8 +10,10 @@
 //! portable command alias, ...) that the new manifest no longer has.
 
 use crate::manifest::Installer;
-use std::collections::BTreeSet;
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The three sets compared between the current and the new manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -221,12 +223,41 @@ pub fn installer_hashes(manifest: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// A package next to this one (its parent `Foo.Bar` for `Foo.Bar.Beta`, or a
-/// sub-package such as `Foo.Bar.Beta` for `Foo.Bar`) that already lists one
-/// of `hashes` in any of its versions. Returns `package version`. WinGet
-/// flags such a pull request as a possible duplicate, because two packages
-/// then offer the same file.
-pub fn sibling_with_hash(
+/// Which packages list each installer hash, for one winget-pkgs clone.
+type HashOwners = HashMap<String, Vec<(String, String)>>;
+
+/// Read once per clone and kept: every installer manifest of winget-pkgs.
+fn hash_owners(repo_root: &Path) -> Arc<HashOwners> {
+    static CACHE: Mutex<Option<(PathBuf, Arc<HashOwners>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((root, owners)) = cache.as_ref()
+        && root == repo_root
+    {
+        return owners.clone();
+    }
+    let found: Vec<(String, String, String)> =
+        crate::filelist::list_files(&repo_root.join("manifests"), "same-file")
+            .into_par_iter()
+            .flat_map_iter(|(id, version, path)| {
+                installer_hashes(&path)
+                    .into_iter()
+                    .map(move |hash| (hash, id.clone(), version.clone()))
+            })
+            .collect();
+    let mut owners = HashOwners::new();
+    for (hash, id, version) in found {
+        owners.entry(hash).or_default().push((id, version));
+    }
+    let owners = Arc::new(owners);
+    *cache = Some((repo_root.to_path_buf(), owners.clone()));
+    owners
+}
+
+/// Another package, under any publisher, that already lists one of `hashes`
+/// in any of its versions. Returns `package version`. WinGet flags such a
+/// pull request as a possible duplicate, because two packages then offer the
+/// same file.
+pub fn other_package_with_hash(
     repo_root: &Path,
     package_id: &str,
     hashes: &BTreeSet<String>,
@@ -234,52 +265,14 @@ pub fn sibling_with_hash(
     if hashes.is_empty() {
         return None;
     }
-    let package_folder = |id: &str| -> Option<PathBuf> {
-        let mut folder = repo_root
-            .join("manifests")
-            .join(id.chars().next()?.to_ascii_lowercase().to_string());
-        folder.extend(id.split('.'));
-        Some(folder)
-    };
-    let mut siblings: Vec<String> = Vec::new();
-    if let Some((parent, _)) = package_id.rsplit_once('.')
-        && parent.contains('.')
-    {
-        siblings.push(parent.to_string());
-    }
-    let own = package_folder(package_id)?;
-    for entry in std::fs::read_dir(&own).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_version = entry
-            .path()
-            .join(format!("{package_id}.installer.yaml"))
-            .is_file();
-        if entry.path().is_dir() && !is_version {
-            siblings.push(format!("{package_id}.{name}"));
-        }
-    }
-    for sibling in siblings {
-        let Some(folder) = package_folder(&sibling) else {
-            continue;
-        };
-        let Ok(versions) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for version in versions.flatten() {
-            let manifest = version.path().join(format!("{sibling}.installer.yaml"));
-            if manifest.is_file()
-                && installer_hashes(&manifest)
-                    .iter()
-                    .any(|hash| hashes.contains(hash))
-            {
-                return Some(format!(
-                    "{sibling} {}",
-                    version.file_name().to_string_lossy()
-                ));
-            }
-        }
-    }
-    None
+    let owners = hash_owners(repo_root);
+    hashes
+        .iter()
+        .filter_map(|hash| owners.get(hash))
+        .flatten()
+        .filter(|(id, _)| !id.eq_ignore_ascii_case(package_id))
+        .min()
+        .map(|(id, version)| format!("{id} {version}"))
 }
 
 /// The generated installer manifest somewhere below `dir`.
@@ -493,10 +486,10 @@ ManifestType: installer
     }
 
     #[test]
-    fn finds_the_same_file_in_a_sibling_package() {
+    fn finds_the_same_file_in_any_other_package() {
         let root = std::env::temp_dir().join(format!("pkgscout-hash-{}", std::process::id()));
         let write = |id: &str, version: &str, hash: &str| {
-            let mut dir = root.join("manifests/f");
+            let mut dir = root.join("manifests").join(id[..1].to_lowercase());
             dir.extend(id.split('.'));
             let dir = dir.join(version);
             std::fs::create_dir_all(&dir).unwrap();
@@ -514,18 +507,28 @@ ManifestType: installer
 
         // The beta package submits the stable package's file.
         assert_eq!(
-            sibling_with_hash(&root, "Foo.Bar.Beta", &set("bbbb")).as_deref(),
+            other_package_with_hash(&root, "Foo.Bar.Beta", &set("bbbb")).as_deref(),
             Some("Foo.Bar 1.1")
         );
         // The stable package submits the beta package's file.
         assert_eq!(
-            sibling_with_hash(&root, "Foo.Bar", &set("cccc")).as_deref(),
+            other_package_with_hash(&root, "Foo.Bar", &set("cccc")).as_deref(),
             Some("Foo.Bar.Beta 2.0")
         );
-        // A new file, an unrelated package with the same hash, no hashes.
-        assert_eq!(sibling_with_hash(&root, "Foo.Bar.Beta", &set("dddd")), None);
-        assert_eq!(sibling_with_hash(&root, "Foo.Bar", &set("aaaa")), None);
-        assert_eq!(sibling_with_hash(&root, "Foo.Bar", &BTreeSet::new()), None);
+        // The same app under another publisher.
+        assert_eq!(
+            other_package_with_hash(&root, "Foo.Bar", &set("aaaa")).as_deref(),
+            Some("Other.Tool 1.0")
+        );
+        // A new file, no hashes.
+        assert_eq!(
+            other_package_with_hash(&root, "Foo.Bar.Beta", &set("dddd")),
+            None
+        );
+        assert_eq!(
+            other_package_with_hash(&root, "Foo.Bar", &BTreeSet::new()),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -133,30 +133,13 @@ pub fn possible_match<'a>(index: &'a HashMap<String, String>, entry: &Entry) -> 
 /// The words winget-pkgs flags in pull request titles: packages removed for a reason, from its
 /// `.github/policies/flaggedPackages.yml`.
 pub fn flagged_words(policy: &str) -> Result<Vec<String>> {
-    fn collect(value: &serde_yaml::Value, words: &mut Vec<String>) {
-        match value {
-            serde_yaml::Value::Mapping(map) => {
-                for (key, inner) in map {
-                    if key.as_str() == Some("titleContains")
-                        && let Some(word) = inner.get("pattern").and_then(|v| v.as_str())
-                    {
-                        words.push(plain(word));
-                    }
-                    collect(inner, words);
-                }
-            }
-            serde_yaml::Value::Sequence(items) => {
-                items.iter().for_each(|item| collect(item, words));
-            }
-            _ => {}
-        }
-    }
-    let value: serde_yaml::Value =
-        serde_yaml::from_str(policy).context("flagged package policy is not YAML")?;
-    let mut words = Vec::new();
-    collect(&value, &mut words);
+    let mut words: Vec<String> = crate::flagged::parse(policy)?
+        .0
+        .iter()
+        .flatten()
+        .map(|condition| plain(&condition.pattern))
+        .collect();
     words.retain(|word| word.len() >= 4);
-    anyhow::ensure!(!words.is_empty(), "flagged package policy lists no words");
     Ok(words)
 }
 
