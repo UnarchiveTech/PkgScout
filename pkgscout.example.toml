@@ -1,0 +1,65 @@
+# Copy to pkgscout.toml (read from the current folder) or pass --config.
+# Every key is optional; flags on the command line win over this file.
+
+repo_root = "../winget-pkgs"
+db = "data/upstream_state.db"
+token_env = "GITHUB_TOKEN"          # name of the variable, not the token
+target_repo = "microsoft/winget-pkgs"
+rules_dir = "rules"                  # source rules for packages on ordinary websites (*.toml)
+# my_login = "your-github-login"     # tells your PRs apart; env PKGSCOUT_MY_LOGIN wins
+
+[plan]
+rest_delay_ms = 750                  # pause between GitHub REST calls
+search_delay_ms = 2500               # pause between search calls (limit 30/min)
+min_release_age_hours = 0.0          # skip releases younger than this
+allow_prerelease = false             # GitHub's prerelease flag
+pr_check = true                      # skip when an open or merged PR has this version
+file_check = true                    # HEAD each new installer, compare size with the current one
+max_size_change = 4.0                # allowed size factor either way (quarter to 4x)
+recheck_hours = 24.0                 # reuse a saved plan result for the same package and tag
+maintainer_prs = 3                   # last N merged updates all by one other account: leave it to them
+maintainer_grace_hours = 72.0        # ...unless they have not submitted it after this many hours
+parallel = 4                         # candidates checked at the same time (GitHub calls stay paced)
+type_check = true                    # read 2 MB of each new installer; review if its type changed
+
+# Packages never to update. Each needs a reason; `*` matches any characters.
+# Use for packages whose publisher updates WinGet itself, packages you keep
+# by hand, or a lasting false positive. Shown as `skip-listed` in debug-csv.
+# [[skip]]
+# id = "Example.Package.*"
+# reason = "publisher submits updates with its own bot"
+
+# Risk flags: signs in a release that an update will likely fail winget-pkgs
+# validation. `sideload-cert` = a certificate file (.cer, .pfx, ...) ships next
+# to an MSIX package (usually a self-signed package, rejected with
+# Validation-Certificate-Root). `action` is "verify" (the default: download the
+# package, read its signature, skip it only if it is self-signed or unsigned),
+# "allow" (always plan it) or "skip" (never plan it); `*` matches any characters.
+# [[risk]]
+# id = "Example.Package"
+# flag = "sideload-cert"
+# action = "allow"
+
+[download]
+max_download_mb = 4096               # refuse an installer larger than this; 0 = no limit
+download_timeout_secs = 1800         # give up on one installer after this long; 0 = no limit
+
+[apply]
+pause_seconds = 0                    # wait between PR submissions
+retries = 2                          # extra tries after a temporary failure (network, rate limit)
+retry_wait_seconds = 30              # first wait; doubles for each later try
+close_superseded = true              # close your older open PRs for a package after submitting a newer version (needs my_login)
+
+[coverage]
+days = 120.0                         # merged PRs to look at for who updates each package
+automated_prs = 100                  # an account with this many merged PRs ...
+automated_packages = 30              # ... across this many packages counts as automated
+
+[dead_urls]
+fail_days = 30.0                     # report a URL only after it failed from day 1 to day 31 ...
+min_failed_days = 4                  # ... on at least this many different days, with no success in between
+failing_hours = 20.0                 # recheck failing URLs about daily
+healthy_days = 14.0                  # recheck working URLs every two weeks (360k URLs in winget-pkgs)
+workers = 16                         # requests at the same time
+per_host = 4                         # at most this many to one host at a time
+timeout_seconds = 30
