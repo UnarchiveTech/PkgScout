@@ -91,7 +91,7 @@ pub fn verify_before_submit(
 /// a new package, which waits for weeks instead of hours.
 const NEW_PACKAGE_DAYS: i64 = 3;
 
-/// The API address listing one commit of the package's folder made before `until`.
+/// The API address listing the commits of the package's folder made before `until`.
 fn older_commit_url(target_repo: &str, package_id: &str, until: &str) -> Option<String> {
     let first = package_id.chars().next()?.to_ascii_lowercase();
     let folder = format!("manifests/{first}/{}", package_id.replace('.', "/"));
@@ -102,7 +102,7 @@ fn older_commit_url(target_repo: &str, package_id: &str, until: &str) -> Option<
     url.query_pairs_mut()
         .append_pair("path", &folder)
         .append_pair("until", until)
-        .append_pair("per_page", "1");
+        .append_pair("per_page", "100");
     Some(url.into())
 }
 
@@ -124,17 +124,38 @@ fn established(target_repo: &str, package_id: &str, token: Option<&str>) -> Resu
         .map_err(|error| format!("package age check failed (not submitting blind): {error}"))?
         .into_json()
         .map_err(|error| format!("package age check failed (not submitting blind): {error}"))?;
-    judge_age(&commits)
+    judge_age(package_id, &commits)
 }
 
-fn judge_age(commits: &serde_json::Value) -> Result<(), String> {
+fn judge_age(package_id: &str, commits: &serde_json::Value) -> Result<(), String> {
     match commits.as_array() {
-        Some(list) if !list.is_empty() => Ok(()),
+        Some(list)
+            if list
+                .iter()
+                .any(|commit| !names_sub_package(commit, package_id)) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(format!(
             "the package was added less than {NEW_PACKAGE_DAYS} days ago; waiting until it is published"
         )),
         None => Err("package age check failed: unexpected answer".into()),
     }
+}
+
+/// Whether the commit title names a package stored inside this package's folder,
+/// such as `A.B.C` for `A.B`. Its history says nothing about the age of `A.B`.
+fn names_sub_package(commit: &serde_json::Value, package_id: &str) -> bool {
+    let message = commit["commit"]["message"].as_str().unwrap_or_default();
+    let title = message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let prefix = format!("{}.", package_id.to_ascii_lowercase());
+    title.match_indices(&prefix).any(|(at, found)| {
+        title[at + found.len()..].starts_with(|next: char| next.is_ascii_alphanumeric())
+    })
 }
 
 #[cfg(test)]
@@ -146,20 +167,31 @@ mod package_age_tests {
         let url = older_commit_url("o/r", "Pdm-project.pdm", "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
             url,
-            "https://api.github.com/repos/o/r/commits?path=manifests%2Fp%2FPdm-project%2Fpdm&until=2026-01-01T00%3A00%3A00Z&per_page=1"
+            "https://api.github.com/repos/o/r/commits?path=manifests%2Fp%2FPdm-project%2Fpdm&until=2026-01-01T00%3A00%3A00Z&per_page=100"
         );
         assert_eq!(older_commit_url("o/r", "", "x"), None);
     }
 
     #[test]
     fn a_package_without_an_older_commit_waits() {
-        assert!(judge_age(&serde_json::json!([{ "sha": "a" }])).is_ok());
+        assert!(judge_age("A.B", &serde_json::json!([{ "sha": "a" }])).is_ok());
         assert!(
-            judge_age(&serde_json::json!([]))
+            judge_age("A.B", &serde_json::json!([]))
                 .unwrap_err()
                 .contains("less than 3 days")
         );
-        assert!(judge_age(&serde_json::json!({ "message": "rate limit" })).is_err());
+        assert!(judge_age("A.B", &serde_json::json!({ "message": "rate limit" })).is_err());
+    }
+
+    #[test]
+    fn the_history_of_a_sub_package_does_not_count() {
+        let commit = |title: &str| serde_json::json!({ "commit": { "message": title } });
+        let sub = commit("New version: XGo.LLGo.MSVC version 1.0.6 (#1)");
+        assert!(judge_age("XGo.LLGo", &serde_json::json!([sub])).is_err());
+        let own = commit("New version: XGo.LLGo version 1.0.10 (#2)");
+        assert!(judge_age("XGo.LLGo", &serde_json::json!([sub, own])).is_ok());
+        let full_stop = commit("Remove XGo.LLGo.");
+        assert!(judge_age("XGo.LLGo", &serde_json::json!([full_stop])).is_ok());
     }
 }
 

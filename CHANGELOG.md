@@ -22,6 +22,8 @@ All notable changes to PkgScout are listed here. The format follows
   while it ran.
 - An update of a package added to winget-pkgs less than 3 days ago waits, so it
   is not validated as a new package and left in the slower queue.
+- The 3-day wait is no longer skipped for a new package whose folder also holds
+  older sub-packages.
 - An information link that answers with a server error is changed to the same
   address with or without `www.` when that one loads.
 - A manifest with two installers winget cannot tell apart (same type,
